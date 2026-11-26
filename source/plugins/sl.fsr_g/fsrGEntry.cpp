@@ -353,6 +353,45 @@ VkImageCreateInfo imageInfoFromDesc(const chi::ResourceDescription& desc)
     return info;
 }
 
+// FFX's frame-generation swap chain ends waitForPresents with vkDeviceWaitIdle, after it waited for
+// its own queues. Other submitters share the device: the host's async compute queue may hold work that
+// waits for DXVK submissions queued behind the present that called it, and a device-wide wait there
+// never ends. FFX's own queue waits are all it needs, so its device wait does nothing.
+VKAPI_ATTR VkResult VKAPI_CALL FfxDeviceWaitIdle(VkDevice)
+{
+    return VK_SUCCESS;
+}
+
+// Points one of a module's imports at a replacement. False when the module does not import it.
+bool patchImport(HMODULE module, const char* library, const char* function, void* replacement)
+{
+    auto* base = reinterpret_cast<uint8_t*>(module);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const auto& imports = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!imports.VirtualAddress)
+        return false;
+    for (auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + imports.VirtualAddress); desc->Name; ++desc) {
+        if (_stricmp(reinterpret_cast<const char*>(base + desc->Name), library) != 0)
+            continue;
+        const auto* names = reinterpret_cast<const IMAGE_THUNK_DATA*>(base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+        auto* slots = reinterpret_cast<IMAGE_THUNK_DATA*>(base + desc->FirstThunk);
+        for (; names->u1.AddressOfData; ++names, ++slots) {
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal))
+                continue;
+            const auto* byName = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
+            if (std::strcmp(reinterpret_cast<const char*>(byName->Name), function) != 0)
+                continue;
+            DWORD protection = 0;
+            if (!VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), PAGE_READWRITE, &protection))
+                return false;
+            slots->u1.Function = reinterpret_cast<ULONG_PTR>(replacement);
+            VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), protection, &protection);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool loadFFX(fsr::FSRContext& ctx)
 {
     if (ctx.ffxModule)
@@ -366,6 +405,12 @@ bool loadFFX(fsr::FSRContext& ctx)
     ffxLoadFunctions(&ctx.ffxApi, ctx.ffxModule);
     if (!ctx.ffxApi.CreateContext || !ctx.ffxApi.DestroyContext || !ctx.ffxApi.Configure || !ctx.ffxApi.Dispatch) {
         SL_LOG_ERROR("sl.fsr_g: amd_fidelityfx_vk.dll missing FFX-API entry points");
+        FreeLibrary(ctx.ffxModule);
+        ctx.ffxModule = nullptr;
+        return false;
+    }
+    if (!patchImport(ctx.ffxModule, "vulkan-1.dll", "vkDeviceWaitIdle", reinterpret_cast<void*>(&FfxDeviceWaitIdle))) {
+        SL_LOG_ERROR("sl.fsr_g: amd_fidelityfx_vk.dll's vkDeviceWaitIdle import could not be replaced — FSR disabled");
         FreeLibrary(ctx.ffxModule);
         ctx.ffxModule = nullptr;
         return false;
