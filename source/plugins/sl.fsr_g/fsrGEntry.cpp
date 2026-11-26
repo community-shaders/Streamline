@@ -249,16 +249,27 @@ ffxReturnCode_t ffxDestroyContextSEH(ffxFunctions& api, ffxContext* context,
 
 // FFX submits composition synchronously from its replacement vkQueuePresentKHR while DXVK holds its own
 // queue mutex. Serialize the plugin callback with a separate leaf mutex: acquiring DXVK's queue lock here
-// would recursively take the lock already held by the presenter and deadlock.
+// would recursively take the lock already held by the presenter and deadlock. DXVK's submission lock is
+// not held through its present, so the host's own queues could submit beside this: take it around the
+// submission only (dxvkLockPresentSubmissions), never across FFX's waits.
 std::mutex g_ffxGameQueueSubmitMutex;
 PFN_vkQueueSubmit g_ffxRealQueueSubmit = nullptr;
 VkQueue g_ffxGameQueue = VK_NULL_HANDLE;
+using PFN_dxvkLockPresentSubmissions = BOOL(__stdcall*)(BOOL);
 VkResult FfxGameQueueSubmit(uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence)
 {
     if (!g_ffxRealQueueSubmit || g_ffxGameQueue == VK_NULL_HANDLE)
         return VK_ERROR_INITIALIZATION_FAILED;
+    static const auto lockPresentSubmissions = [] {
+        const HMODULE dxvk = GetModuleHandleW(L"dxvk_d3d11.dll");
+        return dxvk ? reinterpret_cast<PFN_dxvkLockPresentSubmissions>(GetProcAddress(dxvk, "dxvkLockPresentSubmissions")) : nullptr;
+    }();
     std::lock_guard<std::mutex> lock(g_ffxGameQueueSubmitMutex);
-    return g_ffxRealQueueSubmit(g_ffxGameQueue, submitCount, pSubmits, fence);
+    const bool locked = lockPresentSubmissions && lockPresentSubmissions(TRUE);
+    const VkResult result = g_ffxRealQueueSubmit(g_ffxGameQueue, submitCount, pSubmits, fence);
+    if (locked)
+        lockPresentSubmissions(FALSE);
+    return result;
 }
 
 VkImageLayout ffxStateToLayout(uint32_t state)
