@@ -27,4 +27,28 @@ FfxApiResource resourceDX12(void* resource, uint32_t state)
 {
     return ffxApiGetResourceDX12(static_cast<ID3D12Resource*>(resource), state);
 }
+
+uint32_t stateFromD3D12(uint32_t d3d12State)
+{
+    switch (static_cast<D3D12_RESOURCE_STATES>(d3d12State)) {
+        case D3D12_RESOURCE_STATE_UNORDERED_ACCESS:
+            return FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+        case D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:
+            return FFX_API_RESOURCE_STATE_COMPUTE_READ;
+        case D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:
+            return FFX_API_RESOURCE_STATE_PIXEL_READ;
+        case D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:
+            return FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        case D3D12_RESOURCE_STATE_COPY_SOURCE:
+            return FFX_API_RESOURCE_STATE_COPY_SRC;
+        case D3D12_RESOURCE_STATE_COPY_DEST:
+            return FFX_API_RESOURCE_STATE_COPY_DEST;
+        case D3D12_RESOURCE_STATE_RENDER_TARGET:
+            return FFX_API_RESOURCE_STATE_RENDER_TARGET;
+        case D3D12_RESOURCE_STATE_GENERIC_READ:
+            return FFX_API_RESOURCE_STATE_GENERIC_READ;
+        default:
+            return FFX_API_RESOURCE_STATE_COMMON;
+    }
+}
 }

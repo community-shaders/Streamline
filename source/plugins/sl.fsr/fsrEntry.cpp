@@ -2,8 +2,8 @@
 * Community Shaders sl.fsr plugin — AMD FidelityFX FSR3 upscaling ONLY (feature kFeatureFSR).
 *
 * Drives FFX-API through Streamline's evaluate mechanism: amd_fidelityfx_vk.dll on a Vulkan device (DXVK's, or a native one),
-* amd_fidelityfx_dx12.dll on a D3D12 device. On D3D12 the host leaves the inputs in a shader-read state and the output in
-* UNORDERED_ACCESS, and FFX's own backend moves what it needs, so the plugin records no barriers there.
+* amd_fidelityfx_dx12.dll on a D3D12 device. On D3D12 the plugin hands FFX each image in the state its tag names, and FFX's own
+* backend moves what it needs and back, so the plugin records no barriers there.
 * The host tags ScalingInputColor / ScalingOutputColor / Depth / MotionVectors + sets common Constants
 * (jitter, camera) and calls slEvaluateFeature(kFeatureFSR); fsrEndEvaluation records ffxDispatch(upscale)
 * onto the SL-provided command buffer. FSR3 FRAME GENERATION lives in a SEPARATE, independently-loadable
@@ -318,13 +318,15 @@ FfxApiResource wrapAndTransition(fsr::FSRContext& ctx, VkCommandBuffer cmd, Comm
     return ffxApiGetResourceVK(reinterpret_cast<void*>(image), fdesc, ffxState);
 }
 
-// D3D12: the tagged ID3D12Resource in the state the host left it in (its tag's legacy state): a shader-read state for an input,
-// UNORDERED_ACCESS for the output. FFX's DX12 backend reads the description from the resource.
-FfxApiResource wrapD3D12(CommonResource& cr, bool output)
+// D3D12: the tagged ID3D12Resource in the state its tag names (the host leaves its images in COMMON). FFX's DX12 backend moves each
+// resource from that state to the state its pass needs, and back to it at the end of the dispatch. It reads the description from
+// the resource.
+FfxApiResource wrapD3D12(CommonResource& cr)
 {
     chi::Resource res = cr;
-    const uint32_t state = output ? FFX_API_RESOURCE_STATE_UNORDERED_ACCESS : FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
-    return fsr::resourceDX12(res ? res->native : nullptr, state);
+    if (!res || !res->native)
+        return fsr::resourceDX12(nullptr, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    return fsr::resourceDX12(res->native, fsr::stateFromD3D12(res->state));
 }
 
 }
@@ -391,9 +393,9 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
     const bool d3d12 = ctx.platform == RenderAPI::eD3D12;
 
     // Depth + MV feed the upscale; wrap+transition once (D3D12: as the host left them).
-    FfxApiResource depthRes = d3d12 ? wrapD3D12(depth, false) :
+    FfxApiResource depthRes = d3d12 ? wrapD3D12(depth) :
         wrapAndTransition(ctx, cmd, depth, FFX_API_RESOURCE_STATE_COMPUTE_READ, FFX_API_RESOURCE_USAGE_DEPTHTARGET, true, restore);
-    FfxApiResource mvecRes = d3d12 ? wrapD3D12(mvec, false) :
+    FfxApiResource mvecRes = d3d12 ? wrapD3D12(mvec) :
         wrapAndTransition(ctx, cmd, mvec, FFX_API_RESOURCE_STATE_COMPUTE_READ, FFX_API_RESOURCE_USAGE_READ_ONLY, false, restore);
     // The motion-vector resource MUST carry the SAME dimensions/subrect as depth — FFX reconstructs MV against
     // the depth grid, so a size mismatch (e.g. a full-res MV texture vs a render-res depth) misaligns the
@@ -412,7 +414,7 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
         ffxDispatchDescUpscale dp{};
         dp.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
         dp.commandList = reinterpret_cast<void*>(cmdList);
-        dp.color = d3d12 ? wrapD3D12(colorIn, false) :
+        dp.color = d3d12 ? wrapD3D12(colorIn) :
             wrapAndTransition(ctx, cmd, colorIn, FFX_API_RESOURCE_STATE_COMPUTE_READ, FFX_API_RESOURCE_USAGE_READ_ONLY, false, restore);
         dp.depth = depthRes;
         dp.motionVectors = mvecRes;
@@ -421,7 +423,7 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
         dp.reactive = none;
         dp.transparencyAndComposition = none;
         dp.exposure = none;
-        dp.output = d3d12 ? wrapD3D12(colorOut, true) :
+        dp.output = d3d12 ? wrapD3D12(colorOut) :
             wrapAndTransition(ctx, cmd, colorOut, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV, false, restore);
         dp.motionVectorScale = motionVectorScale;
         dp.renderSize = { renderW, renderH };

@@ -15,4 +15,8 @@ ffxCreateContextDescHeader* backendDescDX12(void* device);
 
 //! a_resource (an ID3D12Resource*, or null) as FFX takes it, in a_state (an FfxApiResourceState).
 FfxApiResource resourceDX12(void* resource, uint32_t state);
+
+//! a_d3d12State (a D3D12_RESOURCE_STATES value, as a D3D12 tag carries it) as an FfxApiResourceState. States FFX has no name for
+//! are taken as COMMON.
+uint32_t stateFromD3D12(uint32_t d3d12State);
 }
