@@ -33,6 +33,7 @@
 #include "ffx_api/ffx_framegeneration.h"
 #include "ffx_api/vk/ffx_api_vk.h"
 
+#include "source/plugins/sl.fsr/ffxVulkan.h"
 #include "source/plugins/sl.fsr_g/fsrGDX12.h"
 #include "source/plugins/sl.fsr_g/fsrGShared.h"
 
@@ -138,35 +139,10 @@ namespace
 // Shared by the upscale and FG-prepare dispatches so both describe the scene at the same scale.
 constexpr float kSkyrimViewSpaceToMeters = 0.01428222656f;
 
-// --- DXVK ⇄ unmodified prebuilt-FFX VK backend shim (ported from CS FidelityFX.cpp) -------------
-// The stock amd_fidelityfx_vk.dll calls two functions that resolve to NULL on DXVK without null-checks:
-//   vkGetBufferMemoryRequirements2KHR (DXVK promoted it to core, dropped the KHR alias) and
-//   vkCmdWriteBufferMarker(2)AMD (DXVK enumerates VK_AMD_buffer_marker but leaves the entries NULL).
-// Route the first to the core entry; stub the markers to a no-op so the UNMODIFIED DLL runs on DXVK.
-PFN_vkGetDeviceProcAddr g_realDeviceProcAddr = nullptr;
-
 // Set while FFX creates its inner swapchain inside createFgSwapchain. FFX's inner vkCreateSwapchainKHR
 // re-enters the SL interposer, where our CreateSwapchainKHR hook sees this flag and creates the swapchain
 // on the genuine driver with Skip=true so the interposer's other frame-generation hooks do not wrap it.
 std::atomic<bool> g_creatingFgSwapchain{ false };
-
-VKAPI_ATTR void VKAPI_CALL Noop_vkCmdWriteBufferMarker(
-    VkCommandBuffer, VkPipelineStageFlagBits, VkBuffer, VkDeviceSize, uint32_t) {}
-
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DxvkFfxGetDeviceProcAddr(VkDevice device, const char* pName)
-{
-    if (!pName || !g_realDeviceProcAddr)
-        return nullptr;
-    if (std::strcmp(pName, "vkGetBufferMemoryRequirements2KHR") == 0) {
-        if (auto p = g_realDeviceProcAddr(device, "vkGetBufferMemoryRequirements2KHR"))
-            return p;
-        return g_realDeviceProcAddr(device, "vkGetBufferMemoryRequirements2");
-    }
-    if (std::strcmp(pName, "vkCmdWriteBufferMarkerAMD") == 0 ||
-        std::strcmp(pName, "vkCmdWriteBufferMarker2AMD") == 0)
-        return reinterpret_cast<PFN_vkVoidFunction>(&Noop_vkCmdWriteBufferMarker);
-    return g_realDeviceProcAddr(device, pName);
-}
 
 // SEH-guarded FFX calls use leaf functions so __try has no C++ objects requiring unwinding
 // (C2712). The stock FFX DLL can access-violate on DXVK; latch the feature off instead of crashing.
@@ -475,8 +451,12 @@ bool destroyFgContext(fsr::FSRContext& ctx)
 
     ffxContext context = ctx.fgContext;
     bool faulted = false;
-    const ffxReturnCode_t rc = ffxDestroyContextSEH(
-        ctx.ffxApi, &context, ctx.dispatchFaulted, &faulted);
+    ffxReturnCode_t rc = FFX_API_RETURN_ERROR;
+    {
+        // The context's images go with it, so no frame in flight runs it.
+        const ffxvk::DestroyViewsNow now;
+        rc = ffxDestroyContextSEH(ctx.ffxApi, &context, ctx.dispatchFaulted, &faulted);
+    }
     if (rc != FFX_API_RETURN_OK) {
         ctx.dispatchFaulted.store(true, std::memory_order_release);
         ctx.fgContextTeardownRetryDisabled = faulted;
@@ -592,8 +572,8 @@ bool ensureFgContext(fsr::FSRContext& ctx, uint32_t displayW, uint32_t displayH,
     backendDesc.header.pNext = nullptr;
     backendDesc.vkDevice = (VkDevice)device;
     backendDesc.vkPhysicalDevice = (VkPhysicalDevice)physical;
-    g_realDeviceProcAddr = ctx.realDeviceProcAddr;
-    backendDesc.vkDeviceProcAddr = &DxvkFfxGetDeviceProcAddr;
+    ffxvk::g_realDeviceProcAddr = ctx.realDeviceProcAddr;
+    backendDesc.vkDeviceProcAddr = &ffxvk::getDeviceProcAddr;
 
     ffxCreateContextDescFrameGeneration fgDesc{};
     fgDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
@@ -1089,6 +1069,7 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
                 ffxReturnCode_t prepareRc = FFX_API_RETURN_ERROR;
                 {
                     std::lock_guard<std::mutex> dispatchLock(g_fgDispatchMutex);
+                    ffxvk::beginFrame(prep.frameID);
                     if (ctx.fgContext && ctx.fgSwapchainContext && ctx.fgWrappedSwapchain != VK_NULL_HANDLE)
                         prepareRc = ffxDispatchSEH(
                             ctx.ffxApi, &ctx.fgContext, &prep.header, ctx.dispatchFaulted);
@@ -1596,6 +1577,7 @@ void slOnPluginShutdown()
         SL_LOG_ERROR("sl.fsr_g: retaining FFX runtime after failed context teardown");
         return;
     }
+    ffxvk::destroyRetiredViews();
     if (ctx.ffxModule)
         FreeLibrary(ctx.ffxModule);
     ctx.ffxModule = nullptr;

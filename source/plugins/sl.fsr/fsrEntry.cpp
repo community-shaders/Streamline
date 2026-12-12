@@ -40,6 +40,7 @@
 #include "ffx_api/ffx_upscale.h"
 #include "ffx_api/vk/ffx_api_vk.h"
 #include "source/plugins/sl.fsr/fsrDX12.h"
+#include "source/plugins/sl.fsr/ffxVulkan.h"
 
 using json = nlohmann::json;
 
@@ -89,100 +90,11 @@ namespace
 // Shared by the upscale and FG-prepare dispatches so both describe the scene at the same scale.
 constexpr float kSkyrimViewSpaceToMeters = 0.01428222656f;
 
-// --- DXVK ⇄ unmodified prebuilt-FFX VK backend shim (ported from CS FidelityFX.cpp) -------------
-// The stock amd_fidelityfx_vk.dll calls two functions that resolve to NULL on DXVK without null-checks:
-//   vkGetBufferMemoryRequirements2KHR (DXVK promoted it to core, dropped the KHR alias) and
-//   vkCmdWriteBufferMarker(2)AMD (DXVK enumerates VK_AMD_buffer_marker but leaves the entries NULL).
-// Route the first to the core entry; stub the markers to a no-op so the UNMODIFIED DLL runs on DXVK.
-PFN_vkGetDeviceProcAddr g_realDeviceProcAddr = nullptr;
-
-VKAPI_ATTR void VKAPI_CALL Noop_vkCmdWriteBufferMarker(
-    VkCommandBuffer, VkPipelineStageFlagBits, VkBuffer, VkDeviceSize, uint32_t) {}
-
-// Frames a replaced context or an image view FFX destroyed is kept: the host's frames in flight plus 4 frames of margin.
-constexpr uint32_t kRetireFrames = kFSRHostFramesInFlight + 4;
-
-// FFX's backend keeps a ring of FFX_MAX_QUEUED_FRAMES (4) frames of image views and, while it records frame N, destroys those of
-// frame N - 3. The GPU may still run that frame, so the views are destroyed kRetireFrames evaluated frames later. Evaluated frames
-// are counted, not the host's frame ids: ids can skip, and a frame without an evaluate only keeps the views longer. The plugin sees
-// no fence or timeline of the host's, so the count is what makes this safe, and it holds while the host keeps to
-// kFSRHostFramesInFlight.
-struct RetiredView { VkDevice device; VkImageView view; uint32_t evaluated; };
-PFN_vkDestroyImageView g_realDestroyImageView = nullptr;
-std::mutex g_retiredViewsMutex;
-std::vector<RetiredView> g_retiredViews;
-uint32_t g_evaluatedFrames = 0;
-uint32_t g_lastEvaluatedId = UINT32_MAX;
-bool g_destroyViewsNow = false;  // Inside DestroyContext: no frame in flight runs the context any more.
-
-VKAPI_ATTR void VKAPI_CALL Retire_vkDestroyImageView(VkDevice device, VkImageView view, const VkAllocationCallbacks*)
-{
-    if (view == VK_NULL_HANDLE)
-        return;
-    std::lock_guard<std::mutex> lock(g_retiredViewsMutex);
-    if (g_destroyViewsNow)
-        g_realDestroyImageView(device, view, nullptr);
-    else
-        g_retiredViews.push_back({ device, view, g_evaluatedFrames });
-}
-
-// Destroys the retired views no frame in flight can still use. All of them when all is set (shutdown).
-void destroyRetiredViews(bool all)
-{
-    std::lock_guard<std::mutex> lock(g_retiredViewsMutex);
-    auto keep = g_retiredViews.begin();
-    for (const RetiredView& entry : g_retiredViews) {
-        if (!all && g_evaluatedFrames - entry.evaluated < kRetireFrames)
-            *keep++ = entry;
-        else
-            g_realDestroyImageView(entry.device, entry.view, nullptr);
-    }
-    g_retiredViews.erase(keep, g_retiredViews.end());
-}
-
-// Counts the frame with this id once, however many viewports evaluate in it, then destroys the views that are old enough.
-void beginEvaluatedFrame(uint32_t id)
-{
-    if (id == g_lastEvaluatedId)
-        return;
-    g_lastEvaluatedId = id;
-    {
-        std::lock_guard<std::mutex> lock(g_retiredViewsMutex);
-        ++g_evaluatedFrames;
-    }
-    destroyRetiredViews(false);
-}
-
 // Destroys a context whose frames the GPU has finished, its image views at once.
 ffxReturnCode_t destroyContext(fsr::FSRContext& ctx, ffxContext* context)
 {
-    const auto setNow = [](bool now) {
-        std::lock_guard<std::mutex> lock(g_retiredViewsMutex);
-        g_destroyViewsNow = now;
-    };
-    setNow(true);
-    const ffxReturnCode_t rc = ctx.ffxApi.DestroyContext(context, nullptr);
-    setNow(false);
-    return rc;
-}
-
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DxvkFfxGetDeviceProcAddr(VkDevice device, const char* pName)
-{
-    if (!pName || !g_realDeviceProcAddr)
-        return nullptr;
-    if (std::strcmp(pName, "vkGetBufferMemoryRequirements2KHR") == 0) {
-        if (auto p = g_realDeviceProcAddr(device, "vkGetBufferMemoryRequirements2KHR"))
-            return p;
-        return g_realDeviceProcAddr(device, "vkGetBufferMemoryRequirements2");
-    }
-    if (std::strcmp(pName, "vkCmdWriteBufferMarkerAMD") == 0 ||
-        std::strcmp(pName, "vkCmdWriteBufferMarker2AMD") == 0)
-        return reinterpret_cast<PFN_vkVoidFunction>(&Noop_vkCmdWriteBufferMarker);
-    if (std::strcmp(pName, "vkDestroyImageView") == 0) {
-        g_realDestroyImageView = reinterpret_cast<PFN_vkDestroyImageView>(g_realDeviceProcAddr(device, pName));
-        return g_realDestroyImageView ? reinterpret_cast<PFN_vkVoidFunction>(&Retire_vkDestroyImageView) : nullptr;
-    }
-    return g_realDeviceProcAddr(device, pName);
+    const ffxvk::DestroyViewsNow now;
+    return ctx.ffxApi.DestroyContext(context, nullptr);
 }
 
 // SEH-guarded FFX calls — kept in their OWN functions so __try has no C++ objects requiring unwinding
@@ -290,7 +202,7 @@ bool destroyRetired(fsr::FSRContext& ctx, uint32_t frame, bool all)
     bool ok = true;
     auto keep = ctx.retiredContexts.begin();
     for (auto& entry : ctx.retiredContexts) {
-        if (!all && frame - entry.second < kRetireFrames) {
+        if (!all && frame - entry.second < ffxvk::kRetireFrames) {
             *keep++ = entry;
             continue;
         }
@@ -307,13 +219,14 @@ bool destroyRetired(fsr::FSRContext& ctx, uint32_t frame, bool all)
 bool ensureUpscaleContext(fsr::FSRContext& ctx, uint32_t renderW, uint32_t renderH,
     uint32_t displayW, uint32_t displayH, bool colorHDR, uint32_t frame)
 {
-    beginEvaluatedFrame(frame);
+    if (ctx.platform == RenderAPI::eVulkan)
+        ffxvk::beginFrame(frame);
     if (!destroyRetired(ctx, frame, false))
         return false;
     if (ctx.upscaleContext && ctx.ctxRenderW >= renderW && ctx.ctxRenderH >= renderH &&
         ctx.ctxDisplayW == displayW && ctx.ctxDisplayH == displayH && ctx.ctxColorHDR == colorHDR)
         return true;
-    // Earlier frames may still run the old context on the GPU, so it is destroyed kRetireFrames later.
+    // Earlier frames may still run the old context on the GPU, so it is destroyed ffxvk::kRetireFrames later.
     if (ctx.upscaleContext) {
         ctx.retiredContexts.emplace_back(ctx.upscaleContext, frame);
         ctx.upscaleContext = nullptr;
@@ -333,8 +246,8 @@ bool ensureUpscaleContext(fsr::FSRContext& ctx, uint32_t renderW, uint32_t rende
         backendDesc.header.pNext = nullptr;
         backendDesc.vkDevice = (VkDevice)device;
         backendDesc.vkPhysicalDevice = (VkPhysicalDevice)physical;
-        g_realDeviceProcAddr = ctx.realDeviceProcAddr;
-        backendDesc.vkDeviceProcAddr = &DxvkFfxGetDeviceProcAddr;
+        ffxvk::g_realDeviceProcAddr = ctx.realDeviceProcAddr;
+        backendDesc.vkDeviceProcAddr = &ffxvk::getDeviceProcAddr;
         backend = &backendDesc.header;
     }
 
@@ -624,7 +537,7 @@ bool slOnPluginStartup(const char* jsonConfig, void* device)
 
     // Resolve the REAL (un-interposed) device functions for the FFX backend + our barriers from the GENUINE
     // driver loader in System32 — NOT GetModuleHandle("vulkan-1.dll"), which under full interposition IS
-    // sl.interposer.dll. The DxvkFfxGetDeviceProcAddr shim routes the FFX upscale backend through
+    // sl.interposer.dll. The ffxvk::getDeviceProcAddr shim routes the FFX upscale backend through
     // realDeviceProcAddr; vkCmdPipelineBarrier drives our resource transitions. The interposer already
     // self-loaded this same genuine module, so LoadLibrary just bumps its refcount.
     wchar_t sysDir[MAX_PATH]{};
@@ -657,7 +570,7 @@ void slOnPluginShutdown()
         if (ctx.upscaleContext)
             destroyContext(ctx, &ctx.upscaleContext);
     }
-    destroyRetiredViews(true);
+    ffxvk::destroyRetiredViews();
     ctx.retiredContexts.clear();
     ctx.upscaleContext = nullptr;
     if (ctx.ffxModule)
