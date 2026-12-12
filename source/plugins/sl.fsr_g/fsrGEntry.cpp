@@ -9,6 +9,8 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "include/sl.h"
@@ -231,6 +233,22 @@ ffxReturnCode_t ffxDestroyContextSEH(ffxFunctions& api, ffxContext* context,
 std::mutex g_ffxGameQueueSubmitMutex;
 PFN_vkQueueSubmit g_ffxRealQueueSubmit = nullptr;
 VkQueue g_ffxGameQueue = VK_NULL_HANDLE;
+
+// The host leaves the image it presents in PRESENT_SRC. FFX's swap chain reads that image (its replacement buffer) as
+// SHADER_READ_ONLY and records no transition from PRESENT_SRC. So each image has a command buffer with that transition, and the
+// first submission of a present runs the image's: it carries the semaphores the present waits for, so the transition comes after
+// the host's work and before FFX's first read.
+struct PresentTransitions
+{
+    VkDevice device = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    PFN_vkDestroyCommandPool destroyPool = nullptr;
+    std::vector<VkCommandBuffer> buffers;  // one an image of the wrapped swap chain
+};
+PresentTransitions g_presentTransitions;
+// The transition this thread's present still has to submit. FFX's first submission is on the presenting thread, its pacing
+// threads submit at other times.
+thread_local VkCommandBuffer t_presentTransition = VK_NULL_HANDLE;
 using PFN_dxvkLockPresentSubmissions = BOOL(__stdcall*)(BOOL);
 VkResult FfxGameQueueSubmit(uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence)
 {
@@ -240,6 +258,16 @@ VkResult FfxGameQueueSubmit(uint32_t submitCount, const VkSubmitInfo* pSubmits, 
         const HMODULE dxvk = GetModuleHandleW(L"dxvk_d3d11.dll");
         return dxvk ? reinterpret_cast<PFN_dxvkLockPresentSubmissions>(GetProcAddress(dxvk, "dxvkLockPresentSubmissions")) : nullptr;
     }();
+    std::vector<VkSubmitInfo> submits;
+    std::vector<VkCommandBuffer> commandBuffers;
+    if (t_presentTransition != VK_NULL_HANDLE && submitCount) {
+        commandBuffers.push_back(std::exchange(t_presentTransition, VK_NULL_HANDLE));
+        commandBuffers.insert(commandBuffers.end(), pSubmits[0].pCommandBuffers, pSubmits[0].pCommandBuffers + pSubmits[0].commandBufferCount);
+        submits.assign(pSubmits, pSubmits + submitCount);
+        submits[0].commandBufferCount = static_cast<uint32_t>(commandBuffers.size());
+        submits[0].pCommandBuffers = commandBuffers.data();
+        pSubmits = submits.data();
+    }
     std::lock_guard<std::mutex> lock(g_ffxGameQueueSubmitMutex);
     const bool locked = lockPresentSubmissions && lockPresentSubmissions(TRUE);
     const VkResult result = g_ffxRealQueueSubmit(g_ffxGameQueue, submitCount, pSubmits, fence);
@@ -619,6 +647,88 @@ bool ensureFgContext(fsr::FSRContext& ctx, uint32_t displayW, uint32_t displayH,
     return true;
 }
 
+// With no present of the wrapped swap chain in flight.
+void destroyPresentTransitions()
+{
+    auto& transitions = g_presentTransitions;
+    if (transitions.pool != VK_NULL_HANDLE)
+        transitions.destroyPool(transitions.device, transitions.pool, nullptr);
+    transitions = {};
+}
+
+// Records the transitions for the wrapped swap chain's images. Without them FFX reads the images in the wrong layout.
+bool createPresentTransitions(fsr::FSRContext& ctx, VkDevice device)
+{
+    destroyPresentTransitions();
+    if (!ctx.realDeviceProcAddr || !ctx.fgSwapchainFns.pOutGetSwapchainImagesKHR)
+        return false;
+    const auto load = [&](auto& function, const char* name) {
+        function = reinterpret_cast<std::remove_reference_t<decltype(function)>>(ctx.realDeviceProcAddr(device, name));
+        return function != nullptr;
+    };
+    PFN_vkCreateCommandPool createPool = nullptr;
+    PFN_vkDestroyCommandPool destroyPool = nullptr;
+    PFN_vkAllocateCommandBuffers allocate = nullptr;
+    PFN_vkBeginCommandBuffer begin = nullptr;
+    PFN_vkEndCommandBuffer end = nullptr;
+    PFN_vkCmdPipelineBarrier barrier = nullptr;
+    if (!load(createPool, "vkCreateCommandPool") || !load(destroyPool, "vkDestroyCommandPool") || !load(allocate, "vkAllocateCommandBuffers") ||
+        !load(begin, "vkBeginCommandBuffer") || !load(end, "vkEndCommandBuffer") || !load(barrier, "vkCmdPipelineBarrier"))
+        return false;
+
+    uint32_t count = 0;
+    if (ctx.fgSwapchainFns.pOutGetSwapchainImagesKHR(device, ctx.fgWrappedSwapchain, &count, nullptr) < 0 || !count)
+        return false;
+    std::vector<VkImage> images(count);
+    if (ctx.fgSwapchainFns.pOutGetSwapchainImagesKHR(device, ctx.fgWrappedSwapchain, &count, images.data()) < 0)
+        return false;
+
+    auto& transitions = g_presentTransitions;
+    VkCommandPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    poolInfo.queueFamilyIndex = ctx.gameQueueFamily;
+    if (createPool(device, &poolInfo, nullptr, &transitions.pool) != VK_SUCCESS)
+        return false;
+    transitions.device = device;
+    transitions.destroyPool = destroyPool;
+    transitions.buffers.resize(count);
+    VkCommandBufferAllocateInfo allocateInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    allocateInfo.commandPool = transitions.pool;
+    allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocateInfo.commandBufferCount = count;
+    bool ok = allocate(device, &allocateInfo, transitions.buffers.data()) == VK_SUCCESS;
+    for (uint32_t i = 0; ok && i < count; ++i) {
+        VkCommandBufferBeginInfo beginInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+        ok = begin(transitions.buffers[i], &beginInfo) == VK_SUCCESS;
+        if (!ok)
+            break;
+        VkImageMemoryBarrier toRead{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+        toRead.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        toRead.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        toRead.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        toRead.srcQueueFamilyIndex = toRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toRead.image = images[i];
+        toRead.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        barrier(transitions.buffers[i], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &toRead);
+        ok = end(transitions.buffers[i]) == VK_SUCCESS;
+    }
+    if (!ok)
+        destroyPresentTransitions();
+    return ok;
+}
+
+// The host's present of the wrapped swap chain, through FFX.
+VkResult presentWrapped(fsr::FSRContext& ctx, VkQueue queue, const VkPresentInfoKHR* presentInfo)
+{
+    for (uint32_t i = 0; i < presentInfo->swapchainCount; ++i)
+        if (presentInfo->pSwapchains[i] == ctx.fgWrappedSwapchain && presentInfo->pImageIndices[i] < g_presentTransitions.buffers.size())
+            t_presentTransition = g_presentTransitions.buffers[presentInfo->pImageIndices[i]];
+    const VkResult result = ctx.fgSwapchainFns.pOutQueuePresentKHR(queue, presentInfo);
+    t_presentTransition = VK_NULL_HANDLE;
+    return result;
+}
+
 // Tear down the FG swapchain context (stops its present + interpolation threads, destroys the real
 // VkSwapchainKHR it owns) and unlink the interpolation context.
 bool destroyFgSwapchain(fsr::FSRContext& ctx)
@@ -696,6 +806,7 @@ bool destroyFgSwapchain(fsr::FSRContext& ctx)
         return false;
     }
 
+    destroyPresentTransitions();
     ctx.fgSwapchainContext = nullptr;
     ctx.fgSwapchainFns = {};
     ctx.fgWrappedSwapchain = VK_NULL_HANDLE;
@@ -846,6 +957,13 @@ bool createFgSwapchain(fsr::FSRContext& ctx, VkDevice device, const VkSwapchainC
             ctx.dispatchFaulted) != FFX_API_RETURN_OK ||
         !ctx.fgSwapchainFns.pOutQueuePresentKHR) {
         SL_LOG_ERROR("sl.fsr_g: FG swapchain replacement-function query failed");
+        if (destroyFgSwapchain(ctx))
+            *pSwapchain = VK_NULL_HANDLE;
+        return false;
+    }
+
+    if (!createPresentTransitions(ctx, device)) {
+        SL_LOG_ERROR("sl.fsr_g: the presented images' transitions could not be recorded");
         if (destroyFgSwapchain(ctx))
             *pSwapchain = VK_NULL_HANDLE;
         return false;
@@ -1367,7 +1485,7 @@ VkResult slHookVkQueuePresentKHR(VkQueue Queue, const VkPresentInfoKHR* PresentI
         // else the genuine driver present (turning ON, still a plain swapchain).
         VkResult pr;
         if (wrapped && ctx.fgSwapchainFns.pOutQueuePresentKHR)
-            pr = ctx.fgSwapchainFns.pOutQueuePresentKHR(Queue, PresentInfo);
+            pr = presentWrapped(ctx, Queue, PresentInfo);
         else if (ctx.realQueuePresentKHR)
             pr = ctx.realQueuePresentKHR(Queue, PresentInfo);
         else
@@ -1457,7 +1575,7 @@ VkResult slHookVkQueuePresentKHR(VkQueue Queue, const VkPresentInfoKHR* PresentI
     // showed the un-doubled value. Compute the result locally and publish it once, so the value
     // stays at the previous present's result until this one is known.
     VkResult r = ctx.fgSwapchainFns.pOutQueuePresentKHR ?
-        ctx.fgSwapchainFns.pOutQueuePresentKHR(Queue, PresentInfo) : VK_ERROR_INITIALIZATION_FAILED;
+        presentWrapped(ctx, Queue, PresentInfo) : VK_ERROR_INITIALIZATION_FAILED;
 
     const uint32_t presentedThisFrame = (generatedFrameConfigured && r >= 0 &&
         ctx.generatedDispatchSucceeded.load(std::memory_order_acquire)) ? 2u : 1u;
