@@ -15,6 +15,10 @@
 namespace sl
 {
 
+//! The most frames the host may record ahead of the GPU. On Vulkan the plugin keeps what FFX destroys for this many evaluated
+//! frames and a margin, so a host that allows more must raise it (assert it against the host's own limit).
+constexpr uint32_t kFSRHostFramesInFlight = 4;
+
 //! FSR upscale quality mode (maps to FfxApiUpscaleQualityMode in the plugin).
 enum class FSRMode : uint32_t
 {
