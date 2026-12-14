@@ -109,6 +109,7 @@ struct FSRContext
     bool fgSwapchainTeardownFailed = false;  // protected by frameMutex
     bool fgSwapchainTeardownRetryDisabled = false; // an SEH may have destroyed the context before faulting
     ffxQueryDescSwapchainReplacementFunctionsVK fgSwapchainFns{};
+    bool fgComposesOnPresentQueue = false;  // how the wrapped swapchain composes; set when it is made
     uint32_t fgDisplayW = 0, fgDisplayH = 0, fgRenderW = 0, fgRenderH = 0, fgBackBufferFormat = 0;
     bool fgContextHDR = false;  // the HDR flag the current fgContext was actually built with (vs fgColorHDR desired)
 
@@ -377,8 +378,75 @@ VKAPI_ATTR VkResult VKAPI_CALL FfxDeviceWaitIdle(VkDevice)
     return VK_SUCCESS;
 }
 
-// Points one of a module's imports at a replacement. False when the module does not import it.
-bool patchImport(HMODULE module, const char* library, const char* function, void* replacement)
+// The semaphores FFX's presents wait for while it composes on the present queue, one an image of its swapchain. It calls its
+// presents in turn, under its own lock.
+struct ImagePresents
+{
+    PFN_vkQueuePresentKHR present = nullptr;  // FFX's own import
+    VkDevice device = VK_NULL_HANDLE;
+    PFN_vkCreateSemaphore createSemaphore = nullptr;
+    PFN_vkDestroySemaphore destroySemaphore = nullptr;
+    std::vector<VkSemaphore> semaphores;
+};
+ImagePresents g_imagePresents;
+
+// FFX's present into its swapchain. Composing on the present queue, FFX signals one semaphore for every present, but a present
+// holds its semaphore until its image is acquired again. So the signal moves to the image's semaphore, which FFX's wait for the
+// acquired image shows to be free.
+VKAPI_ATTR VkResult VKAPI_CALL FfxQueuePresent(VkQueue queue, const VkPresentInfoKHR* presentInfo)
+{
+    auto& presents = g_imagePresents;
+    if (!fsr::getContext()->fgComposesOnPresentQueue || presentInfo->swapchainCount != 1 || presentInfo->waitSemaphoreCount != 1)
+        return presents.present(queue, presentInfo);
+
+    const uint32_t image = presentInfo->pImageIndices[0];
+    if (image >= presents.semaphores.size())
+        presents.semaphores.resize(image + 1, VK_NULL_HANDLE);
+    VkSemaphore& semaphore = presents.semaphores[image];
+    if (semaphore == VK_NULL_HANDLE) {
+        const VkSemaphoreCreateInfo info{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        if (const VkResult result = presents.createSemaphore(presents.device, &info, nullptr, &semaphore); result != VK_SUCCESS)
+            return result;
+    }
+
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    submit.waitSemaphoreCount = 1;
+    submit.pWaitSemaphores = presentInfo->pWaitSemaphores;
+    submit.pWaitDstStageMask = &stage;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &semaphore;
+    if (const VkResult result = g_ffxRealQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE); result != VK_SUCCESS)
+        return result;
+    VkPresentInfoKHR imagePresent = *presentInfo;
+    imagePresent.pWaitSemaphores = &semaphore;
+    return presents.present(queue, &imagePresent);
+}
+
+// After FFX's swapchain is destroyed, which ends its presents.
+void destroyImagePresents()
+{
+    auto& presents = g_imagePresents;
+    for (const VkSemaphore semaphore : presents.semaphores)
+        if (semaphore != VK_NULL_HANDLE)
+            presents.destroySemaphore(presents.device, semaphore, nullptr);
+    presents.semaphores.clear();
+}
+
+// False when FFX's presents cannot be given the images' semaphores.
+bool prepareImagePresents(fsr::FSRContext& ctx, VkDevice device)
+{
+    auto& presents = g_imagePresents;
+    if (!presents.present || !g_ffxRealQueueSubmit || !ctx.realDeviceProcAddr)
+        return false;
+    presents.device = device;
+    presents.createSemaphore = reinterpret_cast<PFN_vkCreateSemaphore>(ctx.realDeviceProcAddr(device, "vkCreateSemaphore"));
+    presents.destroySemaphore = reinterpret_cast<PFN_vkDestroySemaphore>(ctx.realDeviceProcAddr(device, "vkDestroySemaphore"));
+    return presents.createSemaphore && presents.destroySemaphore;
+}
+
+// Points one of a module's imports at a replacement, and returns what it was in original. False when the module does not import it.
+bool patchImport(HMODULE module, const char* library, const char* function, void* replacement, void** original = nullptr)
 {
     auto* base = reinterpret_cast<uint8_t*>(module);
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
@@ -399,6 +467,8 @@ bool patchImport(HMODULE module, const char* library, const char* function, void
             DWORD protection = 0;
             if (!VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), PAGE_READWRITE, &protection))
                 return false;
+            if (original)
+                *original = reinterpret_cast<void*>(slots->u1.Function);
             slots->u1.Function = reinterpret_cast<ULONG_PTR>(replacement);
             VirtualProtect(&slots->u1.Function, sizeof(slots->u1.Function), protection, &protection);
             return true;
@@ -430,6 +500,9 @@ bool loadFFX(fsr::FSRContext& ctx)
         ctx.ffxModule = nullptr;
         return false;
     }
+    if (!patchImport(ctx.ffxModule, "vulkan-1.dll", "vkQueuePresentKHR", reinterpret_cast<void*>(&FfxQueuePresent),
+            reinterpret_cast<void**>(&g_imagePresents.present)))
+        SL_LOG_WARN("sl.fsr_g: amd_fidelityfx_vk.dll's vkQueuePresentKHR import could not be replaced — it composes on the game queue");
     SL_LOG_INFO("sl.fsr_g: loaded amd_fidelityfx_vk.dll");
     return true;
 }
@@ -807,6 +880,7 @@ bool destroyFgSwapchain(fsr::FSRContext& ctx)
     }
 
     destroyPresentTransitions();
+    destroyImagePresents();
     ctx.fgSwapchainContext = nullptr;
     ctx.fgSwapchainFns = {};
     ctx.fgWrappedSwapchain = VK_NULL_HANDLE;
@@ -907,7 +981,15 @@ bool createFgSwapchain(fsr::FSRContext& ctx, VkDevice device, const VkSwapchainC
     ffxCreateContextDescFrameGenerationSwapChainModeVK mode{};
     mode.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_MODE_VK;
     mode.header.pNext = nullptr;
-    mode.composeOnPresentQueue = false;  // compose on the game queue (FFX default)
+    // Composing on the present queue copies each shown frame once, straight into the swapchain image. On the game queue
+    // FFX copies it into a separate image, then back, then into the swapchain image, all at display size.
+    // FFX has an image for the debug pacing lines only when it composes on the game queue.
+    {
+        std::lock_guard<std::mutex> lock(ctx.optionsMutex);
+        ctx.fgComposesOnPresentQueue = !(ctx.fgDebugFlags & FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_PACING_LINES) &&
+            prepareImagePresents(ctx, device);
+    }
+    mode.composeOnPresentQueue = ctx.fgComposesOnPresentQueue;
 
     ffxCreateContextDescFrameGenerationSwapChainVK desc{};
     desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK;
@@ -1544,6 +1626,9 @@ VkResult slHookVkQueuePresentKHR(VkQueue Queue, const VkPresentInfoKHR* PresentI
         cfg.frameGenerationEnabled = fgEnabled && frame.prepared;
         cfg.allowAsyncWorkloads = false;
         cfg.flags = fgDebugFlags;
+        // The lines appear once the host recreates the swapchain for them (createFgSwapchain).
+        if (ctx.fgComposesOnPresentQueue)
+            cfg.flags &= ~static_cast<uint32_t>(FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_PACING_LINES);
         cfg.onlyPresentGenerated = fgOnlyPresentGenerated;
         cfg.generationRect = { 0, 0, (int32_t)ctx.fgDisplayW, (int32_t)ctx.fgDisplayH };
         // HUDLessColor: the scene without UI, captured this frame in fsrEndEvaluation. With it, FFX extracts the
