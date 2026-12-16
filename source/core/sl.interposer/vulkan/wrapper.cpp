@@ -299,6 +299,18 @@ extern "C"
         uint32_t extraOpticalFlowQueues = 0;
         auto pluginManager = sl::plugin_manager::getInterface();
 
+        // Plugins ask for extensions when any GPU in the system has them, which need not be the GPU this device is for.
+        uint32_t availableExtensionCount{};
+        VK_CHECK_RI(vkEnumerateDeviceExtensionProperties(physicalDevice, NULL, &availableExtensionCount, NULL));
+        std::vector<VkExtensionProperties> availableExtensions(availableExtensionCount);
+        VK_CHECK_RI(vkEnumerateDeviceExtensionProperties(physicalDevice, NULL, &availableExtensionCount, availableExtensions.data()));
+        std::unordered_set<std::string> availableExtensionNames;
+        for (const auto& ext : availableExtensions)
+        {
+            availableExtensionNames.insert(ext.extensionName);
+        }
+        pluginManager->excludeFeaturesByDeviceExtensions(availableExtensionNames);
+
         std::vector<json> configs;
         pluginManager->getLoadedFeatureConfigs(configs);
         for (auto& cfg : configs)

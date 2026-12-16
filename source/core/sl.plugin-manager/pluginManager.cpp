@@ -255,9 +255,36 @@ public:
     {
         for (auto plugin : m_plugins)
         {
-            configList.push_back(plugin->config);
+            if (m_missingDeviceExtension.find(plugin->id) == m_missingDeviceExtension.end())
+            {
+                configList.push_back(plugin->config);
+            }
         }
         return !configList.empty();
+    }
+
+    virtual void excludeFeaturesByDeviceExtensions(const std::unordered_set<std::string>& available) override final
+    {
+        m_missingDeviceExtension.clear();
+        for (auto plugin : m_plugins)
+        {
+            // Every other plugin runs on sl.common, so nothing works without it: the device creation reports what it lacks.
+            if (plugin->id == kFeatureCommon || !plugin->config.contains("/external/vk/device/extensions"_json_pointer))
+            {
+                continue;
+            }
+            std::vector<std::string> required;
+            plugin->config["external"]["vk"]["device"]["extensions"].get_to(required);
+            for (const auto& ext : required)
+            {
+                if (available.find(ext) == available.end())
+                {
+                    SL_LOG_WARN("Feature '%s' is left out: the device has no '%s'", getFeatureAsStr(plugin->id), ext.c_str());
+                    m_missingDeviceExtension[plugin->id] = ext;
+                    break;
+                }
+            }
+        }
     }
 
     virtual bool getLoadedFeatures(std::vector<Feature>& featureList) const override final
@@ -362,6 +389,8 @@ private:
     PluginMap m_featurePluginsMap;
     ConfigMap m_featureExternalConfigMap;
     FeatureSupportedMap m_featureSupportedMap;
+    // The features the Vulkan device cannot run, each with the first extension it lacks
+    std::map<Feature, std::string> m_missingDeviceExtension;
 
     int m_appId = 0;
     inline static PluginManagerStatus s_status = PluginManagerStatus::eUnknown;
@@ -1372,7 +1401,12 @@ Result PluginManager::initializePlugins()
             plugin->onShutdown = reinterpret_cast<api::PFuncOnPluginShutdown*>(plugin->getFunction("slOnPluginShutdown"));
             plugin->onPluginsInitialized = reinterpret_cast<api::PFuncOnPluginsInitialized*>(plugin->getFunction("slOnPluginsInitialized"));
             bool unload = false;
-            if (!plugin->onStartup || !plugin->onShutdown)
+            if (auto missing = m_missingDeviceExtension.find(plugin->id); missing != m_missingDeviceExtension.end())
+            {
+                unload = true;
+                extCfg["feature"]["lastError"] = "Error: the device has no " + missing->second;
+            }
+            else if (!plugin->onStartup || !plugin->onShutdown)
             {
                 unload = true;
                 SL_LOG_ERROR( "onStartup/onShutdown missing for plugin %s", plugin->name.c_str());
