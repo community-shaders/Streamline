@@ -50,6 +50,28 @@ HMODULE loadVulkanLibrary()
     return s_module;
 }
 
+//! Leaves out the plugins this GPU cannot run. Plugins ask for extensions when any GPU in the system has them, which need not be
+//! the GPU the device is for.
+static VkResult excludeFeaturesTheDeviceLacks(VkPhysicalDevice physicalDevice, bool hostMadeDevice)
+{
+    uint32_t availableExtensionCount{};
+    VK_CHECK_RI(vkEnumerateDeviceExtensionProperties(physicalDevice, NULL, &availableExtensionCount, NULL));
+    std::vector<VkExtensionProperties> availableExtensions(availableExtensionCount);
+    VK_CHECK_RI(vkEnumerateDeviceExtensionProperties(physicalDevice, NULL, &availableExtensionCount, availableExtensions.data()));
+    std::unordered_set<std::string> availableExtensionNames;
+    for (const auto& ext : availableExtensions)
+    {
+        availableExtensionNames.insert(ext.extensionName);
+    }
+    // A host enables the KHR extension where a plugin names the older EXT one: the two cannot be enabled together.
+    if (hostMadeDevice && availableExtensionNames.count(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME))
+    {
+        availableExtensionNames.insert(VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+    }
+    sl::plugin_manager::getInterface()->excludeFeaturesByDeviceExtensions(availableExtensionNames);
+    return VK_SUCCESS;
+}
+
 //! Only used when manually hooking Vulkan API
 //! 
 //! Host is in charge and providing information we need
@@ -88,6 +110,13 @@ sl::Result processVulkanInterface(const sl::VulkanInfo* extension)
 
     s_vk.mapVulkanDeviceAPI(s_vk.device);
     s_ddt = s_vk.dispatchDeviceMap[s_vk.device];
+
+    // The host made the device itself (manual hooking), so vkCreateDevice below never saw this GPU.
+    if (excludeFeaturesTheDeviceLacks(extension->physicalDevice, true) != VK_SUCCESS)
+    {
+        SL_LOG_ERROR( "Failed to enumerate the device's extensions");
+        return sl::Result::eErrorVulkanAPI;
+    }
 
     // Allow all plugins to access this information
     sl::param::getInterface()->set(sl::param::global::kVulkanTable, &s_vk);
@@ -299,17 +328,7 @@ extern "C"
         uint32_t extraOpticalFlowQueues = 0;
         auto pluginManager = sl::plugin_manager::getInterface();
 
-        // Plugins ask for extensions when any GPU in the system has them, which need not be the GPU this device is for.
-        uint32_t availableExtensionCount{};
-        VK_CHECK_RI(vkEnumerateDeviceExtensionProperties(physicalDevice, NULL, &availableExtensionCount, NULL));
-        std::vector<VkExtensionProperties> availableExtensions(availableExtensionCount);
-        VK_CHECK_RI(vkEnumerateDeviceExtensionProperties(physicalDevice, NULL, &availableExtensionCount, availableExtensions.data()));
-        std::unordered_set<std::string> availableExtensionNames;
-        for (const auto& ext : availableExtensions)
-        {
-            availableExtensionNames.insert(ext.extensionName);
-        }
-        pluginManager->excludeFeaturesByDeviceExtensions(availableExtensionNames);
+        VK_CHECK_RI(excludeFeaturesTheDeviceLacks(physicalDevice, false));
 
         std::vector<json> configs;
         pluginManager->getLoadedFeatureConfigs(configs);
