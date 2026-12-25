@@ -742,8 +742,30 @@ Result PluginManager::mapPlugins(std::vector<fs::path>& files)
         *plugin = nullptr;
     };
 
+    // Loading a plugin calls its slOnPluginLoad, which tells sl.common what the plugin needs. sl.common then starts it, NGX for one,
+    // even if the plugin is freed below because the host did not request it. So a known plugin that was not requested is not loaded.
+    auto leftOut = [this](const fs::path& path)->bool
+    {
+        if (m_loadAllFeatures) return false;
+        const auto name = path.stem().string();
+        for (Feature f : { kFeatureDLSS, kFeatureNIS, kFeatureReflex, kFeatureDLSS_G, kFeatureNvPerf, kFeatureDeepDVC, kFeatureImGUI, kFeatureDLSS_RR, kFeatureDirectSR, kFeatureLatewarp })
+        {
+            if (name == std::string("sl.") + getFeatureFilenameAsStrNoSL(f))
+            {
+                return std::find(m_featuresToLoad.begin(), m_featuresToLoad.end(), f) == m_featuresToLoad.end();
+            }
+        }
+        return false;
+    };
+
     for (auto pluginFullPath : files)
     {
+        if (leftOut(pluginFullPath))
+        {
+            SL_LOG_INFO("Not loading '%ls' since it was not requested by the host", pluginFullPath.filename().wstring().c_str());
+            continue;
+        }
+
         // From this point any error is fatal since user requested specific set of features
         Plugin *plugin = nullptr;
         if (loadPlugin(pluginFullPath, &plugin))
