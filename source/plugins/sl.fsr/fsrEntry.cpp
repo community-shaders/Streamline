@@ -433,7 +433,8 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
         }
         dp.cameraFar = consts->cameraFar;
         dp.cameraNear = consts->cameraNear;
-        dp.enableSharpening = sharpness > 0.0f;
+        // FFX maps sharpness 0 to its mildest RCAS, not to none.
+        dp.enableSharpening = true;
         dp.sharpness = sharpness;
         dp.cameraFovAngleVertical = consts->cameraFOV;
         dp.viewSpaceToMetersFactor = kSkyrimViewSpaceToMeters;
