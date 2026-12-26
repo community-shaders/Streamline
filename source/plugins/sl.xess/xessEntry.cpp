@@ -76,6 +76,7 @@ struct XeSSContext
     xess_context_handle_t xessContext = nullptr;
     uint32_t ctxOutputWidth = 0, ctxOutputHeight = 0;
     XeSSMode ctxMode = XeSSMode::eOff;
+    bool ctxResponsiveMask = false;
     bool dispatchFaulted = false;
     // Replaced contexts and the frame they were replaced on. Frames still in flight may run them.
     std::vector<std::pair<xess_context_handle_t, uint32_t>> retired;
@@ -196,12 +197,13 @@ bool destroyRetired(xess::XeSSContext& ctx, uint32_t frame, bool all)
     return ok;
 }
 
-//! (Re)create the XeSS context for the requested output size + quality. Returns false on failure.
-bool ensureContext(xess::XeSSContext& ctx, uint32_t outputWidth, uint32_t outputHeight, XeSSMode mode, uint32_t frame)
+//! (Re)create the XeSS context for the requested output size, quality and use of a responsive pixel mask. Returns false on failure.
+bool ensureContext(xess::XeSSContext& ctx, uint32_t outputWidth, uint32_t outputHeight, XeSSMode mode, bool responsiveMask, uint32_t frame)
 {
     if (!destroyRetired(ctx, frame, false))
         return false;
-    if (ctx.xessContext && ctx.ctxOutputWidth == outputWidth && ctx.ctxOutputHeight == outputHeight && ctx.ctxMode == mode)
+    if (ctx.xessContext && ctx.ctxOutputWidth == outputWidth && ctx.ctxOutputHeight == outputHeight && ctx.ctxMode == mode &&
+        ctx.ctxResponsiveMask == responsiveMask)
         return true;
 
     // Earlier frames may still run the old context on the GPU, so it is destroyed kRetireFrames later.
@@ -242,7 +244,8 @@ bool ensureContext(xess::XeSSContext& ctx, uint32_t outputWidth, uint32_t output
     //     reversed-Z. DLSS uses depthInverted=false and FSR sets no FFX_UPSCALE_ENABLE_DEPTH_INVERTED. With
     //     the flag wrongly set, XeSS reads the depth convention backwards and fails disocclusion rejection,
     //     so revealed geometry on large depth discontinuities keeps stale history → fuzzy/smeared.
-    const uint32_t initFlags = XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE;
+    // A context made with the mask flag needs a mask in every execute.
+    const uint32_t initFlags = XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE | (responsiveMask ? XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK : 0);
     if (d3d12)
     {
         ctx.api.d3d12BuildPipelines(ctx.xessContext, nullptr, true, initFlags);
@@ -271,7 +274,8 @@ bool ensureContext(xess::XeSSContext& ctx, uint32_t outputWidth, uint32_t output
     ctx.ctxOutputWidth = outputWidth;
     ctx.ctxOutputHeight = outputHeight;
     ctx.ctxMode = mode;
-    SL_LOG_INFO("sl.xess: context created (%ux%u, quality %u)", outputWidth, outputHeight, (uint32_t)mode);
+    ctx.ctxResponsiveMask = responsiveMask;
+    SL_LOG_INFO("sl.xess: context created (%ux%u, quality %u, responsive mask %d)", outputWidth, outputHeight, (uint32_t)mode, responsiveMask ? 1 : 0);
     return true;
 }
 
@@ -353,11 +357,13 @@ sl::Result xessEndEvaluation(chi::CommandList cmdList, const common::EventData& 
     if (!common::getConsts(evd, &consts))
         return Result::eErrorMissingConstants;
 
-    CommonResource colorIn{}, colorOut{}, depth{}, mvec{};
+    CommonResource colorIn{}, colorOut{}, depth{}, mvec{}, responsive{};
     getTaggedResource(kBufferTypeScalingInputColor, colorIn, evd.frame, evd.id, false, inputs, numInputs);
     getTaggedResource(kBufferTypeScalingOutputColor, colorOut, evd.frame, evd.id, false, inputs, numInputs);
     getTaggedResource(kBufferTypeDepth, depth, evd.frame, evd.id, false, inputs, numInputs);
     getTaggedResource(kBufferTypeMotionVectors, mvec, evd.frame, evd.id, false, inputs, numInputs);
+    // Optional: one where the history should not be used, zero elsewhere.
+    getTaggedResource(kBufferTypeBiasCurrentColorHint, responsive, evd.frame, evd.id, true, inputs, numInputs);
     if (!colorIn || !colorOut || !depth || !mvec)
         return Result::eErrorMissingInputParameter;
 
@@ -382,7 +388,8 @@ sl::Result xessEndEvaluation(chi::CommandList cmdList, const common::EventData& 
     if (mode == XeSSMode::eOff)
         return Result::eOk;
 
-    if (!ensureContext(ctx, outputW, outputH, mode, (uint32_t)evd.frame))
+    const bool hasMask = responsive;
+    if (!ensureContext(ctx, outputW, outputH, mode, hasMask, (uint32_t)evd.frame))
     {
         ctx.dispatchFaulted = true;
         return Result::eErrorExceptionHandler;
@@ -409,6 +416,7 @@ sl::Result xessEndEvaluation(chi::CommandList cmdList, const common::EventData& 
         d3dParams.pColorTexture = native(colorIn);
         d3dParams.pVelocityTexture = native(mvec);
         d3dParams.pDepthTexture = native(depth);
+        d3dParams.pResponsivePixelMaskTexture = hasMask ? native(responsive) : nullptr;
         d3dParams.pOutputTexture = native(colorOut);
         d3dParams.jitterOffsetX = consts->jitterOffset.x;
         d3dParams.jitterOffsetY = consts->jitterOffset.y;
@@ -430,6 +438,8 @@ sl::Result xessEndEvaluation(chi::CommandList cmdList, const common::EventData& 
     params.colorTexture = makeViewInfo(ctx.compute, colorIn, renderW, renderH, false);
     params.depthTexture = makeViewInfo(ctx.compute, depth, renderW, renderH, true);
     params.velocityTexture = makeViewInfo(ctx.compute, mvec, renderW, renderH, false);
+    if (hasMask)
+        params.responsivePixelMaskTexture = makeViewInfo(ctx.compute, responsive, renderW, renderH, false);
     params.outputTexture = makeViewInfo(ctx.compute, colorOut, outputW, outputH, false);
     // consts->jitterOffset is ALREADY negated by the host (CS EvaluateXeSS) — pass it straight through.
     // Negating again here was a double-negation (+jitter) that ghosts under motion.
@@ -448,19 +458,23 @@ sl::Result xessEndEvaluation(chi::CommandList cmdList, const common::EventData& 
     chi::Resource mvecResource = mvec;
     chi::Resource colorOutResource = colorOut;
     const VkImageAspectFlags depthTransitionAspect = getDepthTransitionAspectMask(params.depthTexture.format);
+    chi::Resource responsiveResource = responsive;
+    // The mask comes last: without one it is left out of the loops below.
     const ImageTransition transitions[] = {
         { params.colorTexture.image, static_cast<VkImageLayout>(colorInResource->state), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT },
         { params.depthTexture.image, static_cast<VkImageLayout>(depthResource->state), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depthTransitionAspect },
         { params.velocityTexture.image, static_cast<VkImageLayout>(mvecResource->state), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT },
         { params.outputTexture.image, static_cast<VkImageLayout>(colorOutResource->state), VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_COLOR_BIT },
+        { params.responsivePixelMaskTexture.image, static_cast<VkImageLayout>(hasMask ? responsiveResource->state : 0), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT },
     };
+    const int transitionCount = hasMask ? 5 : 4;
     const VkCommandBuffer cmd = static_cast<VkCommandBuffer>(cmdList);
-    for (const auto& transition : transitions)
-        recordTransition(ctx, cmd, transition.image, transition.originalLayout, transition.xessLayout, transition.aspect);
+    for (int i = 0; i < transitionCount; ++i)
+        recordTransition(ctx, cmd, transitions[i].image, transitions[i].originalLayout, transitions[i].xessLayout, transitions[i].aspect);
 
     xess_result_t r = ctx.api.vkExecute(ctx.xessContext, cmd, &params);
 
-    for (int i = 3; i >= 0; --i)
+    for (int i = transitionCount - 1; i >= 0; --i)
         recordTransition(ctx, cmd, transitions[i].image, transitions[i].xessLayout,
             transitions[i].originalLayout, transitions[i].aspect);
 

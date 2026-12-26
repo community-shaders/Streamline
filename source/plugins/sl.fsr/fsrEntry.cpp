@@ -330,13 +330,15 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
     if (!common::getConsts(evd, &consts))
         return Result::eErrorMissingConstants;
 
-    CommonResource colorIn{}, colorOut{}, depth{}, mvec{};
-    // FSR UPSCALE tags: color in/out + depth + MV, all required. (Frame generation is a separate feature —
+    CommonResource colorIn{}, colorOut{}, depth{}, mvec{}, reactive{}, transparency{};
+    // FSR UPSCALE tags: color in/out + depth + MV, all required, and two optional masks. (Frame generation is a separate feature —
     // kFeatureFSR_G / sl.fsr_g — which tags depth/MV/hudless on its own viewport.)
     getTaggedResource(kBufferTypeScalingInputColor, colorIn, evd.frame, evd.id, false, inputs, numInputs);
     getTaggedResource(kBufferTypeScalingOutputColor, colorOut, evd.frame, evd.id, false, inputs, numInputs);
     getTaggedResource(kBufferTypeDepth, depth, evd.frame, evd.id, false, inputs, numInputs);
     getTaggedResource(kBufferTypeMotionVectors, mvec, evd.frame, evd.id, false, inputs, numInputs);
+    getTaggedResource(kBufferTypeBiasCurrentColorHint, reactive, evd.frame, evd.id, true, inputs, numInputs);
+    getTaggedResource(kBufferTypeTransparencyHint, transparency, evd.frame, evd.id, true, inputs, numInputs);
     if (!colorIn || !colorOut || !depth || !mvec)
         return Result::eErrorMissingInputParameter;
 
@@ -402,8 +404,11 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
         dp.motionVectors = mvecRes;
         const FfxApiResource none = d3d12 ? fsr::resourceDX12(nullptr, FFX_API_RESOURCE_STATE_COMPUTE_READ) :
             ffxApiGetResourceVK(nullptr, {}, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-        dp.reactive = none;
-        dp.transparencyAndComposition = none;
+        // A missing tag is passed on as a null resource, which FFX takes as no mask.
+        dp.reactive = d3d12 ? wrapD3D12(reactive) :
+            wrapAndTransition(ctx, cmd, reactive, FFX_API_RESOURCE_STATE_COMPUTE_READ, FFX_API_RESOURCE_USAGE_READ_ONLY, false, restore);
+        dp.transparencyAndComposition = d3d12 ? wrapD3D12(transparency) :
+            wrapAndTransition(ctx, cmd, transparency, FFX_API_RESOURCE_STATE_COMPUTE_READ, FFX_API_RESOURCE_USAGE_READ_ONLY, false, restore);
         dp.exposure = none;
         dp.output = d3d12 ? wrapD3D12(colorOut) :
             wrapAndTransition(ctx, cmd, colorOut, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV, false, restore);
@@ -442,7 +447,8 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
         static ffxReturnCode_t s_logged = ~0u;
         if (rc != s_logged) {
             s_logged = rc;
-            SL_LOG_INFO("sl.fsr: ffxDispatch(upscale) rc=0x%08X render=%ux%u output=%ux%u", (uint32_t)rc, renderW, renderH, outputW, outputH);
+            SL_LOG_INFO("sl.fsr: ffxDispatch(upscale) rc=0x%08X render=%ux%u output=%ux%u reactive=%d transparency=%d", (uint32_t)rc, renderW, renderH,
+                outputW, outputH, reactive ? 1 : 0, transparency ? 1 : 0);
         }
     }
 
