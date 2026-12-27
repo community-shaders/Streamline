@@ -39,8 +39,12 @@
 #include "source/core/sl.interposer/versions.h"
 #include "source/core/sl.interposer/hook.h"
 #include "source/plugins/sl.imgui/imgui.h"
+#include "source/plugins/sl.common/commonInterface.h"
 #include "_artifacts/gitVersion.h"
 #include "include/sl_helpers.h"
+#include "external/vulkan/include/vulkan/vulkan.h"
+
+#include <d3d12.h>
 
 namespace sl
 {
@@ -1371,6 +1375,64 @@ void PluginManager::populateLoaderJSON(uint32_t deviceType, json& config)
     };
 }
 
+//! The adapter the host's device is on
+static bool getDeviceLUID(ID3D12Device* d3d12Device, VkPhysicalDevice vkPhysicalDevice, LUID& luid)
+{
+    if (d3d12Device)
+    {
+        luid = d3d12Device->GetAdapterLuid();
+        return true;
+    }
+    if (!vkPhysicalDevice)
+    {
+        return false;
+    }
+    auto loader = GetModuleHandleW(L"vulkan-1.dll");
+    auto getProperties = loader ? reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(GetProcAddress(loader, "vkGetPhysicalDeviceProperties2")) : nullptr;
+    if (!getProperties)
+    {
+        return false;
+    }
+    VkPhysicalDeviceIDProperties id{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+    VkPhysicalDeviceProperties2 properties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id };
+    getProperties(vkPhysicalDevice, &properties);
+    if (!id.deviceLUIDValid)
+    {
+        return false;
+    }
+    static_assert(sizeof(luid) == VK_LUID_SIZE);
+    memcpy(&luid, id.deviceLUID, sizeof(luid));
+    return true;
+}
+
+//! sl.common asks the NVIDIA adapter of the newest architecture for its memory budget at every present, also when the device is on
+//! another adapter. Such an adapter may be powered down when nothing uses it: each question then wakes it, which holds the present for
+//! about a fifth of a second. An adapter without an architecture is not picked.
+static void skipIdleAdapters(param::IParameters* parameters, const LUID& device)
+{
+    common::SystemCaps* caps{};
+    param::getPointerParam(parameters, param::common::kSystemCaps, &caps);
+    if (!caps)
+    {
+        return;
+    }
+    auto same = [&](const common::Adapter& adapter) { return memcmp(&adapter.id, &device, sizeof(device)) == 0; };
+    // Without the device's own adapter in it the table is not what it is taken for
+    if (std::none_of(std::begin(caps->adapters), std::end(caps->adapters), same))
+    {
+        SL_LOG_WARN("The device's adapter is not among those sl.common found: its choice of adapter is left alone");
+        return;
+    }
+    for (auto& adapter : caps->adapters)
+    {
+        if (adapter.architecture && !same(adapter))
+        {
+            SL_LOG_INFO("Adapter with LUID %u.%u (architecture 0x%x) is not the device's: its memory is not asked for", adapter.id.HighPart, adapter.id.LowPart, adapter.architecture);
+            adapter.architecture = 0;
+        }
+    }
+}
+
 Result PluginManager::initializePlugins()
 {
     if (s_status == PluginManagerStatus::ePluginsLoaded)
@@ -1413,6 +1475,11 @@ Result PluginManager::initializePlugins()
         SL_LOG_INFO("Initializing plugins - api %u.%u.%u - application ID %u", m_api.major, m_api.minor, m_api.build, m_appId);
 
         param::IParameters* parameters = param::getInterface();
+
+        if (LUID luid{}; getDeviceLUID(m_d3d12Device, m_vkPhysicalDevice, luid))
+        {
+            skipIdleAdapters(parameters, luid);
+        }
 
         auto plugins = m_plugins;
         for (auto plugin : plugins)
