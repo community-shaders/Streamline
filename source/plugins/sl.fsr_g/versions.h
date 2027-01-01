@@ -1,6 +1,6 @@
 /*
 * Copyright (c) 2022-2023 NVIDIA CORPORATION. All rights reserved
-* Community Shaders sl.fsr_g plugin — AMD FidelityFX FSR3 frame generation.
+* Community Shaders sl.fsr_g plugin — AMD FidelityFX FSR frame generation.
 */
 #include "source/shared/sharedVersions.h"
 

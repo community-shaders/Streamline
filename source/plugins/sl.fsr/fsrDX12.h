@@ -5,8 +5,8 @@
 
 #include <cstdint>
 
-#include "ffx_api/ffx_api.h"
-#include "ffx_api/ffx_api_types.h"
+#include "api/include/ffx_api.h"
+#include "api/include/ffx_api_types.h"
 
 namespace sl::fsr
 {

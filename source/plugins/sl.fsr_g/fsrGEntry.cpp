@@ -1,5 +1,5 @@
 /*
- * Community Shaders FSR 3 frame-generation Streamline plugin.
+ * Community Shaders FSR frame-generation Streamline plugin.
  * Uses a dedicated depth, motion-vector, and HUD-less viewport with an FFX Vulkan swapchain, or on D3D12 FFX's DX12
  * swapchain (fsrGDX12.cpp).
  */
@@ -9,6 +9,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -28,12 +29,10 @@
 
 #include "include/sl_fsr_g.h"
 
-// FFX-API (descriptor structs for the prebuilt amd_fidelityfx_vk.dll, resolved at runtime). FFX now
-// lives inside the fork under external/fidelityfx-sdk.
-#include "ffx_api/ffx_api.h"
-#include "ffx_api/ffx_api_loader.h"
-#include "ffx_api/ffx_framegeneration.h"
-#include "ffx_api/vk/ffx_api_vk.h"
+// FFX-API, under external/fidelityfx-sdk.
+#include "framegeneration/include/ffx_framegeneration.h"
+#include "framegeneration/include/vk/ffx_api_framegeneration_vk.h"
+#include "source/plugins/sl.fsr/ffxRuntime.h"
 
 #include "source/plugins/sl.fsr/ffxVulkan.h"
 #include "source/plugins/sl.fsr_g/fsrGDX12.h"
@@ -56,8 +55,7 @@ struct FSRContext
     chi::ICompute* compute{};
 
     // FFX-API runtime.
-    HMODULE ffxModule = nullptr;
-    ffxFunctions ffxApi{};
+    ffxrt::Runtime ffx{};
     std::atomic<bool> dispatchFaulted{ false };
 
     // Resolved device functions for the FFX backend + our barriers.
@@ -109,8 +107,13 @@ struct FSRContext
     bool fgSwapchainTeardownFailed = false;  // protected by frameMutex
     bool fgSwapchainTeardownRetryDisabled = false; // an SEH may have destroyed the context before faulting
     ffxQueryDescSwapchainReplacementFunctionsVK fgSwapchainFns{};
+    // What the wrapped swapchain was made with, for its destruction.
+    VkDevice fgSwapchainDevice = VK_NULL_HANDLE;
+    std::optional<VkAllocationCallbacks> fgSwapchainAllocator;
     bool fgComposesOnPresentQueue = false;  // how the wrapped swapchain composes; set when it is made
     uint32_t fgDisplayW = 0, fgDisplayH = 0, fgRenderW = 0, fgRenderH = 0, fgBackBufferFormat = 0;
+    uint32_t fgMajor = 0;                    // of the FidelityFX version fgContext runs
+    bool fgVersionsLogged = false;
     bool fgContextHDR = false;  // the HDR flag the current fgContext was actually built with (vs fgColorHDR desired)
 
     // HUDLessColor is the scene without UI at display resolution. FFX consumes it during present to mask UI,
@@ -148,7 +151,7 @@ constexpr float kSkyrimViewSpaceToMeters = 0.01428222656f;
 std::atomic<bool> g_creatingFgSwapchain{ false };
 
 // SEH-guarded FFX calls use leaf functions so __try has no C++ objects requiring unwinding
-// (C2712). The stock FFX DLL can access-violate on DXVK; latch the feature off instead of crashing.
+// (C2712). FFX can access-violate on a device it does not expect; latch the feature off instead of crashing.
 ffxReturnCode_t ffxCreateContextSEH(ffxFunctions& api, ffxContext* context,
     ffxCreateContextDescHeader* desc, std::atomic<bool>& dispatchFaulted)
 {
@@ -179,7 +182,7 @@ ffxReturnCode_t ffxDispatchSEH(ffxFunctions& api, ffxContext* context,
     }
 }
 ffxReturnCode_t ffxConfigureSEH(ffxFunctions& api, ffxContext* context,
-    ffxConfigureDescHeader* desc, std::atomic<bool>& dispatchFaulted, bool* faulted = nullptr)
+    const ffxConfigureDescHeader* desc, std::atomic<bool>& dispatchFaulted, bool* faulted = nullptr)
 {
     if (faulted)
         *faulted = false;
@@ -318,18 +321,6 @@ uint32_t layoutToFfxState(VkImageLayout layout)
         case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: return FFX_API_RESOURCE_STATE_COPY_DEST;
         default:                                   return FFX_API_RESOURCE_STATE_COMPUTE_READ;
     }
-}
-
-std::wstring getPluginDir()
-{
-    HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(&getPluginDir), &self);
-    wchar_t path[MAX_PATH]{};
-    GetModuleFileNameW(self, path, MAX_PATH);
-    std::wstring p = path;
-    auto slash = p.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? L"." : p.substr(0, slash);
 }
 
 // Record a layout transition for one image on the SL command buffer; returns the old layout to restore.
@@ -479,31 +470,18 @@ bool patchImport(HMODULE module, const char* library, const char* function, void
 
 bool loadFFX(fsr::FSRContext& ctx)
 {
-    if (ctx.ffxModule)
+    if (ctx.ffx.loader)
         return true;
-    std::wstring dll = getPluginDir() + L"\\amd_fidelityfx_vk.dll";
-    ctx.ffxModule = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!ctx.ffxModule) {
-        SL_LOG_WARN("sl.fsr_g: amd_fidelityfx_vk.dll not found next to the plugin — FSR disabled");
+    if (!ffxrt::load(ctx.ffx, L"amd_fidelityfx_framegeneration_vk.dll", L"amd_fidelityfx_loader_vk.dll", "sl.fsr_g"))
+        return false;
+    if (!patchImport(ctx.ffx.effect, "vulkan-1.dll", "vkDeviceWaitIdle", reinterpret_cast<void*>(&FfxDeviceWaitIdle))) {
+        SL_LOG_ERROR("sl.fsr_g: FidelityFX's vkDeviceWaitIdle import could not be replaced — FSR disabled");
+        ffxrt::unload(ctx.ffx);
         return false;
     }
-    ffxLoadFunctions(&ctx.ffxApi, ctx.ffxModule);
-    if (!ctx.ffxApi.CreateContext || !ctx.ffxApi.DestroyContext || !ctx.ffxApi.Configure || !ctx.ffxApi.Dispatch) {
-        SL_LOG_ERROR("sl.fsr_g: amd_fidelityfx_vk.dll missing FFX-API entry points");
-        FreeLibrary(ctx.ffxModule);
-        ctx.ffxModule = nullptr;
-        return false;
-    }
-    if (!patchImport(ctx.ffxModule, "vulkan-1.dll", "vkDeviceWaitIdle", reinterpret_cast<void*>(&FfxDeviceWaitIdle))) {
-        SL_LOG_ERROR("sl.fsr_g: amd_fidelityfx_vk.dll's vkDeviceWaitIdle import could not be replaced — FSR disabled");
-        FreeLibrary(ctx.ffxModule);
-        ctx.ffxModule = nullptr;
-        return false;
-    }
-    if (!patchImport(ctx.ffxModule, "vulkan-1.dll", "vkQueuePresentKHR", reinterpret_cast<void*>(&FfxQueuePresent),
+    if (!patchImport(ctx.ffx.effect, "vulkan-1.dll", "vkQueuePresentKHR", reinterpret_cast<void*>(&FfxQueuePresent),
             reinterpret_cast<void**>(&g_imagePresents.present)))
-        SL_LOG_WARN("sl.fsr_g: amd_fidelityfx_vk.dll's vkQueuePresentKHR import could not be replaced — it composes on the game queue");
-    SL_LOG_INFO("sl.fsr_g: loaded amd_fidelityfx_vk.dll");
+        SL_LOG_WARN("sl.fsr_g: FidelityFX's vkQueuePresentKHR import could not be replaced — it composes on the game queue");
     return true;
 }
 
@@ -556,7 +534,7 @@ bool destroyFgContext(fsr::FSRContext& ctx)
     {
         // The context's images go with it, so no frame in flight runs it.
         const ffxvk::DestroyViewsNow now;
-        rc = ffxDestroyContextSEH(ctx.ffxApi, &context, ctx.dispatchFaulted, &faulted);
+        rc = ffxDestroyContextSEH(ctx.ffx.api, &context, ctx.dispatchFaulted, &faulted);
     }
     if (rc != FFX_API_RETURN_OK) {
         ctx.dispatchFaulted.store(true, std::memory_order_release);
@@ -581,7 +559,7 @@ ffxReturnCode_t FfxFrameGenDispatchCallback(ffxDispatchDescFrameGeneration* para
     if (!ctx->fgContext)
         return FFX_API_RETURN_ERROR;
     const ffxReturnCode_t result = ffxDispatchSEH(
-        ctx->ffxApi, &ctx->fgContext, &params->header, ctx->dispatchFaulted);
+        ctx->ffx.api, &ctx->fgContext, &params->header, ctx->dispatchFaulted);
     ctx->generatedDispatchSucceeded.store(result == FFX_API_RETURN_OK, std::memory_order_release);
     return result;
 }
@@ -593,6 +571,26 @@ bool rejectPendingFrame(fsr::FSRContext& ctx, bool* discarded = nullptr)
         *discarded = ctx.pendingFrame.prepared;
     ctx.pendingFrame = {};
     return !ctx.dispatchFaulted.load(std::memory_order_acquire);
+}
+
+// A frame's configuration, with generation off. Call with g_fgDispatchMutex held.
+ffxConfigureDescFrameGeneration frameConfiguration(const fsr::FSRContext& ctx, uint64_t frameID, uint32_t debugFlags, bool onlyPresentGenerated)
+{
+    ffxConfigureDescFrameGeneration cfg{};
+    cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+    cfg.swapChain = reinterpret_cast<void*>(ctx.fgWrappedSwapchain);
+    cfg.frameGenerationCallback = &FfxFrameGenDispatchCallback;
+    cfg.frameGenerationCallbackUserContext = const_cast<fsr::FSRContext*>(&ctx);
+    cfg.frameGenerationEnabled = false;
+    cfg.allowAsyncWorkloads = false;
+    cfg.flags = fsr::supportedDebugFlags(debugFlags, ctx.fgMajor);
+    // The lines appear once the host recreates the swapchain for them (createFgSwapchain).
+    if (ctx.fgComposesOnPresentQueue)
+        cfg.flags &= ~static_cast<uint32_t>(FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_PACING_LINES);
+    cfg.onlyPresentGenerated = onlyPresentGenerated;
+    cfg.generationRect = { 0, 0, (int32_t)ctx.fgDisplayW, (int32_t)ctx.fgDisplayH };
+    cfg.frameID = frameID;
+    return cfg;
 }
 
 // Grab the three distinct queues FFX needs (gameQueue from DXVK's own present queue captured earlier;
@@ -671,14 +669,19 @@ bool ensureFgContext(fsr::FSRContext& ctx, uint32_t displayW, uint32_t displayH,
     ffxCreateBackendVKDesc backendDesc{};
     backendDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
     backendDesc.header.pNext = nullptr;
-    backendDesc.vkDevice = (VkDevice)device;
-    backendDesc.vkPhysicalDevice = (VkPhysicalDevice)physical;
+    backendDesc.deviceContext.vkDevice = (VkDevice)device;
+    backendDesc.deviceContext.vkPhysicalDevice = (VkPhysicalDevice)physical;
     ffxvk::g_realDeviceProcAddr = ctx.realDeviceProcAddr;
-    backendDesc.vkDeviceProcAddr = &ffxvk::getDeviceProcAddr;
+    backendDesc.deviceContext.vkDeviceProcAddr = &ffxvk::getDeviceProcAddr;
+
+    ffxCreateContextDescFrameGenerationVersion versionDesc{};
+    versionDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
+    versionDesc.header.pNext = &backendDesc.header;
+    versionDesc.version = FFX_FRAMEGENERATION_VERSION;
 
     ffxCreateContextDescFrameGeneration fgDesc{};
     fgDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-    fgDesc.header.pNext = &backendDesc.header;
+    fgDesc.header.pNext = &versionDesc.header;
     fgDesc.flags = colorHDR ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0;
     // Async-compute workloads are disabled (frame generation runs on the game queue).
     // Skyrim's depth is standard [0=near .. 1=far], not reversed-Z, so no FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED.
@@ -687,16 +690,23 @@ bool ensureFgContext(fsr::FSRContext& ctx, uint32_t displayW, uint32_t displayH,
     fgDesc.backBufferFormat = backBufferFormat;
 
     // Register FFX's global debug callback so context-creation failures include the failing subsystem.
-    ffxConfigureDescGlobalDebug1 ffxDbg{};
-    ffxDbg.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1;
+    ffxConfigureDescGlobalDebug ffxDbg{};
+    ffxDbg.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG;
+    ffxDbg.effectId = FFX_API_EFFECT_ID_FRAMEGENERATION;
     ffxDbg.fpMessage = &ffxApiLogMessage;
     ffxDbg.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_WARNINGS;
-    if (ctx.ffxApi.Configure)
-        ffxConfigureSEH(ctx.ffxApi, nullptr, &ffxDbg.header, ctx.dispatchFaulted);
+    if (ctx.ffx.api.Configure)
+        ffxConfigureSEH(ctx.ffx.api, nullptr, &ffxDbg.header, ctx.dispatchFaulted);
+
+    if (!ctx.fgVersionsLogged) {
+        ctx.fgVersionsLogged = true;
+        ffxrt::logVersions(ctx.ffx.api, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, &backendDesc.deviceContext, "sl.fsr_g",
+            "frame generation");
+    }
 
     ffxContext newContext = nullptr;
     ffxReturnCode_t rc = ffxCreateContextSEH(
-        ctx.ffxApi, &newContext, &fgDesc.header, ctx.dispatchFaulted);
+        ctx.ffx.api, &newContext, &fgDesc.header, ctx.dispatchFaulted);
     if (rc != FFX_API_RETURN_OK || !newContext) {
         SL_LOG_ERROR("sl.fsr_g: ffxCreateContext(FG) failed 0x%08X", (uint32_t)rc);
         if (newContext) {
@@ -717,6 +727,7 @@ bool ensureFgContext(fsr::FSRContext& ctx, uint32_t displayW, uint32_t displayH,
     }
     ctx.lastPresentedFrameCount.store(1, std::memory_order_release);
     SL_LOG_INFO("sl.fsr_g: FFX FG context created (display %ux%u render %ux%u)", displayW, displayH, renderW, renderH);
+    ctx.fgMajor = ffxrt::logContextVersion(ctx.ffx.api, &ctx.fgContext, "sl.fsr_g", "frame generation");
     return true;
 }
 
@@ -841,7 +852,7 @@ bool destroyFgSwapchain(fsr::FSRContext& ctx)
         std::lock_guard<std::mutex> lock(g_fgDispatchMutex);
         if (ctx.fgContext)
             rc = ffxConfigureSEH(
-                ctx.ffxApi, &ctx.fgContext, &cfg.header, ctx.dispatchFaulted, &faulted);
+                ctx.ffx.api, &ctx.fgContext, &cfg.header, ctx.dispatchFaulted, &faulted);
         if (rc != FFX_API_RETURN_OK) {
             ctx.fgSwapchainTeardownFailed = true;
             ctx.fgSwapchainTeardownRetryDisabled = faulted;
@@ -854,8 +865,8 @@ bool destroyFgSwapchain(fsr::FSRContext& ctx)
     ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK waitDesc{};
     waitDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK;
     bool faulted = false;
-    ffxReturnCode_t rc = ctx.ffxApi.Dispatch ?
-        ffxDispatchSEH(ctx.ffxApi, &ctx.fgSwapchainContext, &waitDesc.header,
+    ffxReturnCode_t rc = ctx.ffx.api.Dispatch ?
+        ffxDispatchSEH(ctx.ffx.api, &ctx.fgSwapchainContext, &waitDesc.header,
             ctx.dispatchFaulted, &faulted) :
         FFX_API_RETURN_ERROR;
     if (rc != FFX_API_RETURN_OK) {
@@ -868,8 +879,8 @@ bool destroyFgSwapchain(fsr::FSRContext& ctx)
 
     ffxContext swapchainContext = ctx.fgSwapchainContext;
     faulted = false;
-    rc = ctx.ffxApi.DestroyContext ?
-        ffxDestroyContextSEH(ctx.ffxApi, &swapchainContext, ctx.dispatchFaulted, &faulted) :
+    rc = ctx.ffx.api.DestroyContext ?
+        ffxDestroyContextSEH(ctx.ffx.api, &swapchainContext, ctx.dispatchFaulted, &faulted) :
         FFX_API_RETURN_ERROR;
     if (rc != FFX_API_RETURN_OK) {
         ctx.fgSwapchainTeardownFailed = true;
@@ -878,6 +889,11 @@ bool destroyFgSwapchain(fsr::FSRContext& ctx)
             (uint32_t)rc, faulted ? " after exception" : "");
         return false;
     }
+
+    // The swapchain outlives its context. Its destruction gives the window's surface back.
+    if (ctx.fgSwapchainFns.pOutDestroySwapchainFFXAPI)
+        ctx.fgSwapchainFns.pOutDestroySwapchainFFXAPI(ctx.fgSwapchainDevice, ctx.fgWrappedSwapchain,
+            ctx.fgSwapchainAllocator ? &*ctx.fgSwapchainAllocator : nullptr, nullptr);
 
     destroyPresentTransitions();
     destroyImagePresents();
@@ -934,7 +950,7 @@ static bool applyFramePacingTuning(fsr::FSRContext& ctx)
     kv.key = FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING;
     kv.ptr = &pacing;
     const ffxReturnCode_t prc = ffxConfigureSEH(
-        ctx.ffxApi, &ctx.fgSwapchainContext, &kv.header, ctx.dispatchFaulted);
+        ctx.ffx.api, &ctx.fgSwapchainContext, &kv.header, ctx.dispatchFaulted);
     SL_LOG_INFO("sl.fsr_g: FG frame-pacing tuning (rc=0x%08X safety=%.3fms variance=%.3f)",
         (uint32_t)prc, pacing.safetyMarginInMs, pacing.varianceFactor);
     return !ctx.dispatchFaulted.load(std::memory_order_acquire);
@@ -945,7 +961,7 @@ static bool applyFramePacingTuning(fsr::FSRContext& ctx)
 bool createFgSwapchain(fsr::FSRContext& ctx, VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain)
 {
-    if (!ctx.ffxApi.CreateContext || !acquireFgQueues(ctx))
+    if (!ctx.ffx.api.CreateContext || !acquireFgQueues(ctx))
         return false;
     {
         std::lock_guard<std::mutex> frameLock(ctx.frameMutex);
@@ -978,9 +994,13 @@ bool createFgSwapchain(fsr::FSRContext& ctx, VkDevice device, const VkSwapchainC
     acquireQ.queue = ctx.imageAcquireQueue;
     acquireQ.familyIndex = ctx.extraQueueFamily;
 
+    ffxCreateContextDescFrameGenerationSwapChainVersionVK version{};
+    version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_VK;
+    version.version = FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION;
+
     ffxCreateContextDescFrameGenerationSwapChainModeVK mode{};
     mode.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_MODE_VK;
-    mode.header.pNext = nullptr;
+    mode.header.pNext = &version.header;
     // Composing on the present queue copies each shown frame once, straight into the swapchain image. On the game queue
     // FFX copies it into a separate image, then back, then into the swapchain image, all at display size.
     // FFX has an image for the debug pacing lines only when it composes on the game queue.
@@ -1012,12 +1032,14 @@ bool createFgSwapchain(fsr::FSRContext& ctx, VkDevice device, const VkSwapchainC
     g_creatingFgSwapchain.store(true, std::memory_order_release);
     ffxContext swapchainContext = nullptr;
     ffxReturnCode_t rc = ffxCreateContextSEH(
-        ctx.ffxApi, &swapchainContext, &desc.header, ctx.dispatchFaulted);
+        ctx.ffx.api, &swapchainContext, &desc.header, ctx.dispatchFaulted);
     g_creatingFgSwapchain.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> frameLock(ctx.frameMutex);
         ctx.fgSwapchainContext = swapchainContext;
         ctx.fgWrappedSwapchain = *pSwapchain;
+        ctx.fgSwapchainDevice = device;
+        ctx.fgSwapchainAllocator = pAllocator ? std::optional(*pAllocator) : std::nullopt;
     }
     if (rc != FFX_API_RETURN_OK || !swapchainContext || *pSwapchain == VK_NULL_HANDLE) {
         SL_LOG_ERROR("sl.fsr_g: FG swapchain CreateContext failed 0x%08X", (uint32_t)rc);
@@ -1035,9 +1057,9 @@ bool createFgSwapchain(fsr::FSRContext& ctx, VkDevice device, const VkSwapchainC
     ctx.fgSwapchainFns = {};
     ctx.fgSwapchainFns.header.type = FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK;
     ctx.fgSwapchainFns.header.pNext = nullptr;
-    if (ffxQuerySEH(ctx.ffxApi, &ctx.fgSwapchainContext, &ctx.fgSwapchainFns.header,
+    if (ffxQuerySEH(ctx.ffx.api, &ctx.fgSwapchainContext, &ctx.fgSwapchainFns.header,
             ctx.dispatchFaulted) != FFX_API_RETURN_OK ||
-        !ctx.fgSwapchainFns.pOutQueuePresentKHR) {
+        !ctx.fgSwapchainFns.pOutQueuePresentKHR || !ctx.fgSwapchainFns.pOutDestroySwapchainFFXAPI) {
         SL_LOG_ERROR("sl.fsr_g: FG swapchain replacement-function query failed");
         if (destroyFgSwapchain(ctx))
             *pSwapchain = VK_NULL_HANDLE;
@@ -1106,7 +1128,7 @@ bool createFgSwapchain(fsr::FSRContext& ctx, VkDevice device, const VkSwapchainC
         std::lock_guard<std::mutex> lock(g_fgDispatchMutex);
         if (ctx.fgContext)
             configureRc = ffxConfigureSEH(
-                ctx.ffxApi, &ctx.fgContext, &cfg.header, ctx.dispatchFaulted);
+                ctx.ffx.api, &ctx.fgContext, &cfg.header, ctx.dispatchFaulted);
     }
     if (configureRc != FFX_API_RETURN_OK) {
         SL_LOG_ERROR("sl.fsr_g: FG interpolation-context link failed 0x%08X", (uint32_t)configureRc);
@@ -1122,6 +1144,8 @@ bool createFgSwapchain(fsr::FSRContext& ctx, VkDevice device, const VkSwapchainC
     ctx.fgPacingDirty.store(false, std::memory_order_release);
 
     SL_LOG_INFO("sl.fsr_g: FFX FG swapchain created (%ux%u, wrapped 0x%llX)", displayW, displayH, (unsigned long long)ctx.fgWrappedSwapchain);
+    VkDeviceContext versionsOf{ device, ctx.physicalDevice, ctx.realDeviceProcAddr };
+    ffxrt::logVersions(ctx.ffx.api, FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK, &versionsOf, "sl.fsr_g", "frame generation swap chain");
     return true;
 }
 
@@ -1146,7 +1170,7 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
 
     if (ctx.dispatchFaulted.load(std::memory_order_acquire) || ctx.platform != RenderAPI::eVulkan)
         return Result::eErrorNotInitialized;
-    if (!ctx.ffxModule && !loadFFX(ctx))  // lazy load (never in slOnPluginStartup — vkCreateDevice re-entrancy)
+    if (!loadFFX(ctx))  // lazy load (never in slOnPluginStartup — vkCreateDevice re-entrancy)
         return Result::eErrorNotInitialized;
 
     sl::Constants* consts{};
@@ -1192,15 +1216,21 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
     // Setting fgGameplayReached lets the present hook bootstrap-install the FFX swapchain; the prepare
     // dispatch itself only runs once that swapchain (and its FG context) exists.
     bool fgEnabled = false;
+    uint32_t fgDebugFlags = 0;
+    bool fgOnlyPresentGenerated = false;
     {
         std::lock_guard<std::mutex> lock(ctx.optionsMutex);
         fgEnabled = ctx.fgEnabled;
+        fgDebugFlags = ctx.fgDebugFlags;
+        fgOnlyPresentGenerated = ctx.fgOnlyPresentGenerated;
     }
     Result evaluationResult = fgEnabled ? Result::eErrorNotInitialized : Result::eErrorInvalidState;
     if (fgEnabled) {
         ctx.fgGameplayReached.store(true, std::memory_order_release);
         fsr::FrameGenerationFrame frame{};
-        bool hudlessWrapped = false;
+        // The scene without UI. With it, FFX extracts the UI (backbuffer - hudless) and only interpolates the scene, so the HUD
+        // doesn't ghost.
+        FfxApiResource hudlessResource{};
 
         // Capture HUDLessColor for present-time UI extraction. Its exact format and current DXVK layout must
         // match the frame-generation backbuffer contract.
@@ -1214,25 +1244,21 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
             if (compatible) {
                 VkImageCreateInfo hinfo = imageInfoFromDesc(hdesc);
                 FfxApiResourceDescription hfdesc = ffxApiGetImageResourceDescriptionVK(himage, hinfo, FFX_API_RESOURCE_USAGE_READ_ONLY);
-                frame.hudlessResource = ffxApiGetResourceVK(
+                hudlessResource = ffxApiGetResourceVK(
                     reinterpret_cast<void*>(himage), hfdesc, layoutToFfxState((VkImageLayout)hres->state));
-                frame.haveHudless = frame.hudlessResource.resource != nullptr;
-                if (frame.haveHudless) {
-                    frame.hudlessCompatible = true;
-                    hudlessWrapped = true;
-                }
             } else {
                 SL_LOG_WARN("sl.fsr_g: HUD-less format %d does not match backbuffer format %d",
                     (int)hfmt, (int)ctx.fgBackBufferVkFormat);
             }
         }
 
+        const bool hudlessWrapped = hudlessResource.resource != nullptr;
         if (!hudlessWrapped)
             evaluationResult = Result::eErrorComputeFailed;
 
         if (hudlessWrapped && ctx.fgContext && ctx.fgSwapchainContext && ctx.fgWrappedSwapchain != VK_NULL_HANDLE) {
-            ffxDispatchDescFrameGenerationPrepare prep{};
-            prep.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE;
+            ffxDispatchDescFrameGenerationPrepareV2 prep{};
+            prep.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
             prep.flags = 0;
             prep.commandList = reinterpret_cast<void*>(cmd);
             prep.renderSize = { renderW, renderH };
@@ -1254,25 +1280,33 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
                 ctx.fgLastPrepareQpc = qpcNow.QuadPart;
                 prep.frameTimeDelta = deltaMs;
             }
-            prep.unused_reset = false;
+            prep.reset = consts->reset == Boolean::eTrue;
             prep.cameraNear = consts->cameraNear;
             prep.cameraFar = consts->cameraFar;
             prep.cameraFovAngleVertical = consts->cameraFOV;
             prep.viewSpaceToMetersFactor = kSkyrimViewSpaceToMeters;
             prep.depth = depthRes;
             prep.motionVectors = mvecRes;
+            fsr::setPrepareCamera(prep, *consts);
             {
                 std::lock_guard<std::mutex> frameLock(ctx.frameMutex);
                 ctx.pendingFrame = {};
                 prep.frameID = ctx.frameID;
                 frame.frameID = prep.frameID;
+                ffxReturnCode_t configureRc = FFX_API_RETURN_ERROR;
                 ffxReturnCode_t prepareRc = FFX_API_RETURN_ERROR;
                 {
                     std::lock_guard<std::mutex> dispatchLock(g_fgDispatchMutex);
                     ffxvk::beginFrame(prep.frameID);
-                    if (ctx.fgContext && ctx.fgSwapchainContext && ctx.fgWrappedSwapchain != VK_NULL_HANDLE)
-                        prepareRc = ffxDispatchSEH(
-                            ctx.ffxApi, &ctx.fgContext, &prep.header, ctx.dispatchFaulted);
+                    if (ctx.fgContext && ctx.fgSwapchainContext && ctx.fgWrappedSwapchain != VK_NULL_HANDLE) {
+                        ffxConfigureDescFrameGeneration cfg = frameConfiguration(ctx, prep.frameID, fgDebugFlags, fgOnlyPresentGenerated);
+                        cfg.frameGenerationEnabled = true;
+                        cfg.HUDLessColor = hudlessResource;
+                        configureRc = ffxConfigureSEH(ctx.ffx.api, &ctx.fgContext, &cfg.header, ctx.dispatchFaulted);
+                        if (configureRc == FFX_API_RETURN_OK)
+                            prepareRc = ffxDispatchSEH(
+                                ctx.ffx.api, &ctx.fgContext, &prep.header, ctx.dispatchFaulted);
+                    }
                 }
                 if (prepareRc == FFX_API_RETURN_OK) {
                     frame.prepared = true;
@@ -1280,7 +1314,8 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
                     evaluationResult = Result::eOk;
                     evaluationGuard.accepted = true;
                 } else {
-                    SL_LOG_ERROR("sl.fsr_g: FrameGenerationPrepare failed 0x%08X", (uint32_t)prepareRc);
+                    SL_LOG_ERROR("sl.fsr_g: frame %llu: configure 0x%08X, prepare 0x%08X", (unsigned long long)prep.frameID,
+                        (uint32_t)configureRc, (uint32_t)prepareRc);
                     evaluationResult = Result::eErrorComputeFailed;
                 }
             }
@@ -1433,7 +1468,7 @@ VkResult slHookVkCreateSwapchainKHR(VkDevice Device, const VkSwapchainCreateInfo
         Skip = true;
         return VK_ERROR_DEVICE_LOST;
     }
-    if (!ctx.ffxModule && !loadFFX(ctx)) {
+    if (!loadFFX(ctx)) {
         Skip = false;
         return VK_SUCCESS;
     }
@@ -1614,35 +1649,15 @@ VkResult slHookVkQueuePresentKHR(VkQueue Queue, const VkPresentInfoKHR* PresentI
                 (unsigned long long)frameID, (unsigned long long)foreignFrameID, (unsigned long long)count);
     }
 
-    // Interpolate only after evaluation prepared and accepted every resource for this frame.
-    // Other frames remain on the wrapped swapchain's 1:1 present path.
-    bool generatedFrameConfigured = false;
-    if (ctx.fgContext) {
-        ffxConfigureDescFrameGeneration cfg{};
-        cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-        cfg.swapChain = reinterpret_cast<void*>(ctx.fgWrappedSwapchain);
-        cfg.frameGenerationCallback = &FfxFrameGenDispatchCallback;
-        cfg.frameGenerationCallbackUserContext = &ctx;
-        cfg.frameGenerationEnabled = fgEnabled && frame.prepared;
-        cfg.allowAsyncWorkloads = false;
-        cfg.flags = fgDebugFlags;
-        // The lines appear once the host recreates the swapchain for them (createFgSwapchain).
-        if (ctx.fgComposesOnPresentQueue)
-            cfg.flags &= ~static_cast<uint32_t>(FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_PACING_LINES);
-        cfg.onlyPresentGenerated = fgOnlyPresentGenerated;
-        cfg.generationRect = { 0, 0, (int32_t)ctx.fgDisplayW, (int32_t)ctx.fgDisplayH };
-        // HUDLessColor: the scene without UI, captured this frame in fsrEndEvaluation. With it, FFX extracts the
-        // UI (backbuffer - hudless) and only interpolates the scene, so the HUD doesn't ghost. Only pass it when
-        // the resource is in the exact format baked into the interpolation context.
-        if (frame.haveHudless && frame.hudlessCompatible)
-            cfg.HUDLessColor = frame.hudlessResource;
-        cfg.frameID = frameID;
-        {
-            std::lock_guard<std::mutex> lock(g_fgDispatchMutex);
-            const ffxReturnCode_t configureResult = ctx.fgContext ?
-                ffxConfigureSEH(ctx.ffxApi, &ctx.fgContext, &cfg.header,
-                    ctx.dispatchFaulted) : FFX_API_RETURN_ERROR;
-            generatedFrameConfigured = cfg.frameGenerationEnabled && configureResult == FFX_API_RETURN_OK;
+    // Interpolate only a frame the evaluation prepared, which has configured FFX for it. Any other frame turns generation off for
+    // itself and stays on the wrapped swapchain's 1:1 present path.
+    const bool generatedFrameConfigured = fgEnabled && frame.prepared;
+    if (!generatedFrameConfigured) {
+        std::lock_guard<std::mutex> lock(g_fgDispatchMutex);
+        if (ctx.fgContext) {
+            const ffxConfigureDescFrameGeneration cfg = frameConfiguration(ctx, frameID, fgDebugFlags, fgOnlyPresentGenerated);
+            if (const ffxReturnCode_t rc = ffxConfigureSEH(ctx.ffx.api, &ctx.fgContext, &cfg.header, ctx.dispatchFaulted); rc != FFX_API_RETURN_OK)
+                SL_LOG_ERROR("sl.fsr_g: present %llu: configure failed 0x%08X", (unsigned long long)frameID, (uint32_t)rc);
         }
     }
 
@@ -1781,9 +1796,7 @@ void slOnPluginShutdown()
         return;
     }
     ffxvk::destroyRetiredViews();
-    if (ctx.ffxModule)
-        FreeLibrary(ctx.ffxModule);
-    ctx.ffxModule = nullptr;
+    ffxrt::unload(ctx.ffx);
     ctx.registerEvaluateCallbacks(kFeatureFSR_G, nullptr, nullptr);
     plugin::onShutdown(api::getContext());
 }

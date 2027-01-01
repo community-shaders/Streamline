@@ -1,5 +1,5 @@
 /*
- * The device functions sl.fsr and sl.fsr_g hand to FidelityFX's Vulkan backend (amd_fidelityfx_vk.dll), and what the plugins keep
+ * The device functions sl.fsr and sl.fsr_g hand to FidelityFX's Vulkan backend, and what the plugins keep
  * alive for it. Each plugin DLL has its own copy of this state, for the contexts it creates.
  */
 #pragma once
@@ -99,7 +99,7 @@ private:
 inline VKAPI_ATTR void VKAPI_CALL noopCmdWriteBufferMarker(VkCommandBuffer, VkPipelineStageFlagBits, VkBuffer, VkDeviceSize, uint32_t) {}
 
 // FFX's ffxCreateBackendVKDesc::vkDeviceProcAddr. Set g_realDeviceProcAddr first.
-// The stock DLL calls two functions without a null check that DXVK's device may not resolve:
+// FFX calls two functions without a null check that DXVK's device may not resolve:
 //   vkGetBufferMemoryRequirements2KHR (DXVK promoted it to core and dropped the KHR alias): the core entry point instead.
 //   vkCmdWriteBufferMarker(2)AMD (DXVK enumerates VK_AMD_buffer_marker but leaves the entries null): a no-op instead.
 inline VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL getDeviceProcAddr(VkDevice device, const char* name)

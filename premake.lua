@@ -573,7 +573,7 @@ project "sl.template"
 
 	removefiles {"./source/core/sl.extra/extra.cpp"}
 
--- Community Shaders sl.fsr plugin: AMD FidelityFX FSR3 upscaling + frame generation.
+-- Community Shaders sl.fsr plugin: AMD FidelityFX FSR upscaling.
 project "sl.fsr"
 	kind "SharedLib"
 	targetdir (out_dynamic_lib_dir())
@@ -581,9 +581,8 @@ project "sl.fsr"
 	characterset ("MBCS")
 	pluginBasicSetup("fsr")
 
-	-- FFX-API public headers (descriptor structs for the prebuilt amd_fidelityfx_vk.dll, resolved at
-	-- runtime via LoadLibrary). FFX now lives inside the fork; CS no longer references it directly.
-	includedirs { "./external/fidelityfx-sdk/ffx-api/include" }
+	-- FFX-API public headers. The plugin loads FidelityFX's signed DLLs at runtime (ffxRuntime.h).
+	includedirs { "./external/fidelityfx-sdk/Kits/FidelityFX" }
 
 	files {
 		"./source/plugins/sl.fsr/**.json",
@@ -595,7 +594,7 @@ project "sl.fsr"
 
 	removefiles {"./source/core/sl.extra/extra.cpp"}
 
--- Community Shaders sl.fsr_g plugin: AMD FidelityFX FSR3 frame generation (split out of sl.fsr).
+-- Community Shaders sl.fsr_g plugin: AMD FidelityFX FSR frame generation.
 project "sl.fsr_g"
 	kind "SharedLib"
 	targetdir (out_dynamic_lib_dir())
@@ -603,9 +602,8 @@ project "sl.fsr_g"
 	characterset ("MBCS")
 	pluginBasicSetup("fsr_g")
 
-	-- FFX-API public headers (descriptor structs for the prebuilt amd_fidelityfx_vk.dll, resolved at
-	-- runtime via LoadLibrary). FFX now lives inside the fork; CS no longer references it directly.
-	includedirs { "./external/fidelityfx-sdk/ffx-api/include" }
+	-- FFX-API public headers. The plugin loads FidelityFX's signed DLLs at runtime (ffxRuntime.h).
+	includedirs { "./external/fidelityfx-sdk/Kits/FidelityFX" }
 
 	files {
 		"./source/plugins/sl.fsr_g/**.json",

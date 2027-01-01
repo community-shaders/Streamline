@@ -22,7 +22,7 @@ namespace fsr
 {
 namespace dx12
 {
-//! Loads amd_fidelityfx_dx12.dll and keeps a_shared. False when the DLL or its entry points are missing.
+//! Loads FidelityFX's DX12 frame generation and keeps a_shared. False when a DLL or its entry points are missing.
 bool startup(const SharedState& a_shared);
 
 //! Tears down the swap chain context and the interpolation context, then unloads FidelityFX. False if a teardown failed.

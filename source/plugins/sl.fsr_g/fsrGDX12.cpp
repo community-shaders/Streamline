@@ -7,7 +7,8 @@
  * Present per frame still runs through the proxy (presentCommon). The host renders into FFX's replacement back buffers
  * (GetBuffer through the proxy) and paces on FFX's replacement waitable object.
  *
- * The prepare runs on the host's D3D12 list at the evaluate. Each present configures FFX with the frame prepared for it.
+ * The evaluate configures FFX for the frame and records the prepare on the host's D3D12 list. A present without a prepared
+ * frame turns generation off for itself.
  * The swap chain is wrapped only when the host makes one: this backend never asks for a recreate.
  */
 
@@ -26,10 +27,9 @@
 #include "source/platforms/sl.chi/compute.h"
 #include "source/plugins/sl.common/commonInterface.h"
 
-#include "ffx_api/ffx_api.h"
-#include "ffx_api/ffx_api_loader.h"
-#include "ffx_api/ffx_framegeneration.h"
-#include "ffx_api/dx12/ffx_api_dx12.h"
+#include "framegeneration/include/ffx_framegeneration.h"
+#include "framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
+#include "source/plugins/sl.fsr/ffxRuntime.h"
 
 #include "source/plugins/sl.fsr_g/fsrGDX12.h"
 
@@ -47,14 +47,15 @@ constexpr float kSkyrimViewSpaceToMeters = 0.01428222656f;
 struct State
 {
     SharedState shared{};
-    HMODULE module = nullptr;
-    ffxFunctions api{};
+    ffxrt::Runtime ffx{};
 
     // The interpolation context, sized to the swap chain. Guarded by g_dispatchMutex.
     ffxContext fgContext = nullptr;
     uint32_t displayW = 0, displayH = 0;
     DXGI_FORMAT backBufferFormat = DXGI_FORMAT_UNKNOWN;
     bool contextHDR = false;
+    bool versionsLogged = false;
+    uint32_t major = 0;  // of the FidelityFX version fgContext runs
 
     // FFX's swap chain context and its swap chain. The context holds a reference, the proxy holds the one creation gave.
     // Guarded by the shared frameMutex.
@@ -88,22 +89,22 @@ void setFaulted()
 // SEH guards are leaf functions, so __try has no objects to unwind.
 ffxReturnCode_t createContextSEH(ffxContext* context, ffxCreateContextDescHeader* desc)
 {
-    __try { return g.api.CreateContext(context, desc, nullptr); }
+    __try { return g.ffx.api.CreateContext(context, desc, nullptr); }
     __except (EXCEPTION_EXECUTE_HANDLER) { setFaulted(); return FFX_API_RETURN_ERROR; }
 }
 ffxReturnCode_t destroyContextSEH(ffxContext* context)
 {
-    __try { return g.api.DestroyContext(context, nullptr); }
+    __try { return g.ffx.api.DestroyContext(context, nullptr); }
     __except (EXCEPTION_EXECUTE_HANDLER) { setFaulted(); return FFX_API_RETURN_ERROR; }
 }
 ffxReturnCode_t configureSEH(ffxContext* context, const ffxConfigureDescHeader* desc)
 {
-    __try { return g.api.Configure(context, desc); }
+    __try { return g.ffx.api.Configure(context, desc); }
     __except (EXCEPTION_EXECUTE_HANDLER) { setFaulted(); return FFX_API_RETURN_ERROR; }
 }
 ffxReturnCode_t dispatchSEH(ffxContext* context, const ffxDispatchDescHeader* desc)
 {
-    __try { return g.api.Dispatch(context, desc); }
+    __try { return g.ffx.api.Dispatch(context, desc); }
     __except (EXCEPTION_EXECUTE_HANDLER) { setFaulted(); return FFX_API_RETURN_ERROR; }
 }
 
@@ -119,18 +120,6 @@ void ffxApiLogMessage(uint32_t type, const wchar_t* message)
     } else {
         SL_LOG_WARN("sl.fsr_g: [FFX DX12] %s", buf);
     }
-}
-
-std::wstring pluginDir()
-{
-    HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(&pluginDir), &self);
-    wchar_t path[MAX_PATH]{};
-    GetModuleFileNameW(self, path, MAX_PATH);
-    std::wstring p = path;
-    auto slash = p.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? L"." : p.substr(0, slash);
 }
 
 // A D3D12 resource state as FFX names it. The host's frame generation inputs are in the common state.
@@ -213,20 +202,31 @@ bool ensureFgContext(uint32_t a_width, uint32_t a_height, DXGI_FORMAT a_format)
     backend.header.pNext = nullptr;
     backend.device = static_cast<ID3D12Device*>(device);
 
+    ffxCreateContextDescFrameGenerationVersion version{};
+    version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
+    version.header.pNext = &backend.header;
+    version.version = FFX_FRAMEGENERATION_VERSION;
+
     ffxCreateContextDescFrameGeneration desc{};
     desc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-    desc.header.pNext = &backend.header;
+    desc.header.pNext = &version.header;
     // Skyrim's depth is not reversed. Generation runs on the game queue (no async workloads).
     desc.flags = hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0;
     desc.displaySize = { a_width, a_height };
     desc.maxRenderSize = { a_width, a_height };
     desc.backBufferFormat = ffxApiGetSurfaceFormatDX12(a_format);
 
-    ffxConfigureDescGlobalDebug1 debug{};
-    debug.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1;
+    ffxConfigureDescGlobalDebug debug{};
+    debug.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG;
+    debug.effectId = FFX_API_EFFECT_ID_FRAMEGENERATION;
     debug.fpMessage = &ffxApiLogMessage;
     debug.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_WARNINGS;
     configureSEH(nullptr, &debug.header);
+
+    if (!g.versionsLogged) {
+        g.versionsLogged = true;
+        ffxrt::logVersions(g.ffx.api, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, device, "sl.fsr_g", "frame generation");
+    }
 
     ffxContext context = nullptr;
     const ffxReturnCode_t rc = createContextSEH(&context, &desc.header);
@@ -241,6 +241,7 @@ bool ensureFgContext(uint32_t a_width, uint32_t a_height, DXGI_FORMAT a_format)
     g.backBufferFormat = a_format;
     g.contextHDR = hdr;
     SL_LOG_INFO("sl.fsr_g: D3D12 FG context created (%ux%u, DXGI format %d, HDR %d)", a_width, a_height, (int)a_format, (int)hdr);
+    g.major = ffxrt::logContextVersion(g.ffx.api, &g.fgContext, "sl.fsr_g", "frame generation");
     return true;
 }
 
@@ -312,23 +313,8 @@ bool teardownSwapchainLocked()
 bool startup(const SharedState& a_shared)
 {
     g.shared = a_shared;
-    if (g.module)
-        return true;
-    const std::wstring dll = pluginDir() + L"\\amd_fidelityfx_dx12.dll";
-    g.module = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!g.module) {
-        SL_LOG_ERROR("sl.fsr_g: amd_fidelityfx_dx12.dll not found next to the plugin");
-        return false;
-    }
-    ffxLoadFunctions(&g.api, g.module);
-    if (!g.api.CreateContext || !g.api.DestroyContext || !g.api.Configure || !g.api.Dispatch || !g.api.Query) {
-        SL_LOG_ERROR("sl.fsr_g: amd_fidelityfx_dx12.dll lacks FFX-API entry points");
-        FreeLibrary(g.module);
-        g.module = nullptr;
-        return false;
-    }
-    SL_LOG_INFO("sl.fsr_g: loaded amd_fidelityfx_dx12.dll");
-    return true;
+    return g.ffx.loader ||
+        ffxrt::load(g.ffx, L"amd_fidelityfx_framegeneration_dx12.dll", L"amd_fidelityfx_loader_dx12.dll", "sl.fsr_g");
 }
 
 bool shutdown()
@@ -346,10 +332,7 @@ bool shutdown()
         SL_LOG_ERROR("sl.fsr_g: retaining FidelityFX DX12 after a failed teardown");
         return false;
     }
-    if (g.module)
-        FreeLibrary(g.module);
-    g.module = nullptr;
-    g.api = {};
+    ffxrt::unload(g.ffx);
     return true;
 }
 
@@ -381,7 +364,7 @@ Result endEvaluation(void* a_cmdList, const common::EventData& evd, const BaseSt
         }
     } guard;
 
-    if (faulted() || !g.module)
+    if (faulted() || !g.ffx.loader)
         return Result::eErrorNotInitialized;
 
     Constants* consts{};
@@ -425,8 +408,8 @@ Result endEvaluation(void* a_cmdList, const common::EventData& evd, const BaseSt
         return Result::eErrorComputeFailed;
     }
 
-    ffxDispatchDescFrameGenerationPrepare prep{};
-    prep.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE;
+    ffxDispatchDescFrameGenerationPrepareV2 prep{};
+    prep.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
     prep.commandList = a_cmdList;
     prep.renderSize = { renderW, renderH };
     // The host already negates the jitter for FFX.
@@ -445,6 +428,7 @@ Result endEvaluation(void* a_cmdList, const common::EventData& evd, const BaseSt
         g.lastPrepareQpc = now.QuadPart;
         prep.frameTimeDelta = deltaMs;
     }
+    prep.reset = consts->reset == Boolean::eTrue;
     prep.cameraNear = consts->cameraNear;
     prep.cameraFar = consts->cameraFar;
     prep.cameraFovAngleVertical = consts->cameraFOV;
@@ -454,22 +438,36 @@ Result endEvaluation(void* a_cmdList, const common::EventData& evd, const BaseSt
     // FFX reconstructs the motion vectors on depth's grid, so both carry depth's size.
     prep.motionVectors.description.width = prep.depth.description.width;
     prep.motionVectors.description.height = prep.depth.description.height;
+    fsr::setPrepareCamera(prep, *consts);
     prep.frameID = *g.shared.frameID;
 
     fsr::FrameGenerationFrame frame{};
     frame.frameID = prep.frameID;
-    frame.hudlessResource = ffxApiGetResourceDX12(hudlessResource, ffxState(hudlessRes->state));
-    frame.haveHudless = true;
-    frame.hudlessCompatible = true;
 
+    ffxReturnCode_t configureRc = FFX_API_RETURN_ERROR;
     ffxReturnCode_t rc = FFX_API_RETURN_ERROR;
     {
         std::lock_guard<std::mutex> lock(g_dispatchMutex);
-        if (g.fgContext)
-            rc = dispatchSEH(&g.fgContext, &prep.header);
+        if (g.fgContext) {
+            ffxConfigureDescFrameGeneration cfg{};
+            cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+            cfg.swapChain = g.swapchain;
+            cfg.frameGenerationCallback = &frameGenDispatchCallback;
+            cfg.frameGenerationEnabled = true;
+            cfg.allowAsyncWorkloads = false;
+            cfg.flags = fsr::supportedDebugFlags(debugFlags, g.major);
+            cfg.onlyPresentGenerated = onlyGenerated;
+            cfg.generationRect = { 0, 0, (int32_t)g.displayW, (int32_t)g.displayH };
+            cfg.HUDLessColor = ffxApiGetResourceDX12(hudlessResource, ffxState(hudlessRes->state));
+            cfg.frameID = prep.frameID;
+            configureRc = configureSEH(&g.fgContext, &cfg.header);
+            if (configureRc == FFX_API_RETURN_OK)
+                rc = dispatchSEH(&g.fgContext, &prep.header);
+        }
     }
     if (rc != FFX_API_RETURN_OK) {
-        SL_LOG_ERROR("sl.fsr_g: D3D12 FrameGenerationPrepare failed 0x%08X", (uint32_t)rc);
+        SL_LOG_ERROR("sl.fsr_g: D3D12 frame %llu: configure 0x%08X, prepare 0x%08X", (unsigned long long)prep.frameID,
+            (uint32_t)configureRc, (uint32_t)rc);
         return Result::eErrorComputeFailed;
     }
     frame.prepared = true;
@@ -484,7 +482,7 @@ HRESULT slHookDX12CreateSwapChainForHwnd(IDXGIFactory2* pFactory, IUnknown* pDev
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* /*pRestrictToOutput*/, IDXGISwapChain1** ppSwapChain, bool& Skip)
 {
     using namespace fsr::dx12;
-    if (!g.module || !pDesc || !ppSwapChain || !pDevice || !pFactory)
+    if (!g.ffx.loader || !pDesc || !ppSwapChain || !pDevice || !pFactory)
         return S_OK;
     bool enabled = false, hdr = false, onlyGenerated = false;
     uint32_t debugFlags = 0;
@@ -529,8 +527,12 @@ HRESULT slHookDX12CreateSwapChainForHwnd(IDXGIFactory2* pFactory, IUnknown* pDev
     if (pFullscreenDesc)
         fullscreen = *pFullscreenDesc;
     IDXGISwapChain4* swapchain = nullptr;
+    ffxCreateContextDescFrameGenerationSwapChainVersionDX12 version{};
+    version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;
+    version.version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION;
     ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 create{};
     create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12;
+    create.header.pNext = &version.header;
     create.swapchain = &swapchain;
     create.hwnd = hWnd;
     create.desc = &desc;
@@ -587,6 +589,7 @@ HRESULT slHookDX12CreateSwapChainForHwnd(IDXGIFactory2* pFactory, IUnknown* pDev
     *ppSwapChain = swapchain;
     Skip = true;
     SL_LOG_INFO("sl.fsr_g: D3D12 FFX FG swapchain created (%ux%u, DXGI format %d, %u buffers)", desc.Width, desc.Height, (int)desc.Format, desc.BufferCount);
+    ffxrt::logContextVersion(g.ffx.api, &context, "sl.fsr_g", "frame generation swap chain");
     return S_OK;
 }
 
@@ -658,8 +661,15 @@ HRESULT slHookDX12Present(IDXGISwapChain* SwapChain, UINT, UINT Flags, bool&)
         std::lock_guard<std::mutex> lock(g_dispatchMutex);
         sized = g.fgContext && g.displayW == desc.Width && g.displayH == desc.Height && g.backBufferFormat == desc.Format;
     }
-    if (!sized && !ensureFgContext(desc.Width, desc.Height, desc.Format))
-        return DXGI_ERROR_DEVICE_REMOVED;
+    if (!sized) {
+        // What was prepared went with the old context.
+        {
+            std::lock_guard<std::mutex> frameLock(*g.shared.frameMutex);
+            *g.shared.pendingFrame = {};
+        }
+        if (!ensureFgContext(desc.Width, desc.Height, desc.Format))
+            return DXGI_ERROR_DEVICE_REMOVED;
+    }
 
     if (g.shared.fgPacingDirty->exchange(false, std::memory_order_acq_rel))
         applyPacingTuning();
@@ -692,31 +702,34 @@ HRESULT slHookDX12Present(IDXGISwapChain* SwapChain, UINT, UINT Flags, bool&)
                 (unsigned long long)frameID, (unsigned long long)foreignFrameID, (unsigned long long)count);
     }
 
-    ffxConfigureDescFrameGeneration cfg{};
-    cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-    cfg.swapChain = g.swapchain;
-    cfg.frameGenerationCallback = &frameGenDispatchCallback;
-    cfg.frameGenerationEnabled = enabled && frame.prepared;
-    cfg.allowAsyncWorkloads = false;
-    cfg.flags = debugFlags;
-    cfg.onlyPresentGenerated = onlyGenerated;
-    cfg.generationRect = { 0, 0, (int32_t)desc.Width, (int32_t)desc.Height };
-    if (frame.haveHudless && frame.hudlessCompatible)
-        cfg.HUDLessColor = frame.hudlessResource;
-    cfg.frameID = frameID;
-    ffxReturnCode_t rc = FFX_API_RETURN_ERROR;
-    {
-        std::lock_guard<std::mutex> lock(g_dispatchMutex);
-        if (g.fgContext)
-            rc = configureSEH(&g.fgContext, &cfg.header);
+    // The evaluate configured FFX for a prepared frame. Any other frame presents alone.
+    const bool generates = enabled && frame.prepared;
+    if (!generates) {
+        ffxConfigureDescFrameGeneration cfg{};
+        cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+        cfg.swapChain = g.swapchain;
+        cfg.frameGenerationCallback = &frameGenDispatchCallback;
+        cfg.frameGenerationEnabled = false;
+        cfg.allowAsyncWorkloads = false;
+        cfg.flags = fsr::supportedDebugFlags(debugFlags, g.major);
+        cfg.onlyPresentGenerated = onlyGenerated;
+        cfg.generationRect = { 0, 0, (int32_t)desc.Width, (int32_t)desc.Height };
+        cfg.frameID = frameID;
+        ffxReturnCode_t rc = FFX_API_RETURN_ERROR;
+        {
+            std::lock_guard<std::mutex> lock(g_dispatchMutex);
+            if (g.fgContext)
+                rc = configureSEH(&g.fgContext, &cfg.header);
+        }
+        if (rc != FFX_API_RETURN_OK) {
+            setFaulted();
+            SL_LOG_ERROR("sl.fsr_g: D3D12 present configure failed 0x%08X", (uint32_t)rc);
+        }
     }
-    if (rc != FFX_API_RETURN_OK || faulted()) {
-        setFaulted();
-        SL_LOG_ERROR("sl.fsr_g: D3D12 present configure failed 0x%08X", (uint32_t)rc);
+    if (faulted())
         return DXGI_ERROR_DEVICE_REMOVED;
-    }
     g.generatedDispatchSucceeded.store(false, std::memory_order_release);
-    g.presentGenerates = cfg.frameGenerationEnabled;
+    g.presentGenerates = generates;
     g.presentInFlight = true;
     return S_OK;
 }

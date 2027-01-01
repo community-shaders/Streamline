@@ -1,5 +1,5 @@
 /*
- * Public host API for the Community Shaders FSR 3 frame-generation Streamline plugin.
+ * Public host API for the Community Shaders FSR frame-generation Streamline plugin.
  * The host tags depth, motion vectors, and HUD-less color on a dedicated viewport.
  */
 
@@ -11,11 +11,11 @@ namespace sl
 //! FSR frame-generation options (mirrors DLSSGOptions).
 // {E4C5D6F7-8091-42A3-B4C5-D6E7F8091203}
 SL_STRUCT_BEGIN(FSRFrameGenOptions, StructType({ 0xe4c5d6f7, 0x8091, 0x42a3, { 0xb4, 0xc5, 0xd6, 0xe7, 0xf8, 0x09, 0x12, 0x03 } }), kStructVersion1)
-    //! True to enable FSR3 frame generation (present-hook interpolation).
+    //! True to enable FSR frame generation (present-hook interpolation).
     Boolean enabled = Boolean::eFalse;
     //! Whether the presented color is HDR.
     Boolean colorBuffersHDR = Boolean::eFalse;
-    //! FSR3 frame-generation debug overlays, forwarded to ffxConfigureDescFrameGeneration every present.
+    //! FSR frame-generation debug overlays, forwarded to ffxConfigureDescFrameGeneration every present.
     Boolean debugView = Boolean::eFalse;             //! FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW
     Boolean debugTearLines = Boolean::eFalse;        //! FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES
     Boolean debugPacingLines = Boolean::eFalse;      //! FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_PACING_LINES

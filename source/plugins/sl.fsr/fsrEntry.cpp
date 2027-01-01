@@ -1,12 +1,12 @@
 /*
-* Community Shaders sl.fsr plugin — AMD FidelityFX FSR3 upscaling ONLY (feature kFeatureFSR).
+* Community Shaders sl.fsr plugin — AMD FidelityFX FSR upscaling ONLY (feature kFeatureFSR).
 *
-* Drives FFX-API through Streamline's evaluate mechanism: amd_fidelityfx_vk.dll on a Vulkan device (DXVK's, or a native one),
-* amd_fidelityfx_dx12.dll on a D3D12 device. On D3D12 the plugin hands FFX each image in the state its tag names, and FFX's own
+* Drives FFX-API through Streamline's evaluate mechanism: its Vulkan backend on a Vulkan device (DXVK's, or a native one),
+* its DX12 backend on a D3D12 device. FidelityFX picks the newest upscaler the device can run: FSR 4 where its model runs, else 3.1. On D3D12 the plugin hands FFX each image in the state its tag names, and FFX's own
 * backend moves what it needs and back, so the plugin records no barriers there.
 * The host tags ScalingInputColor / ScalingOutputColor / Depth / MotionVectors + sets common Constants
 * (jitter, camera) and calls slEvaluateFeature(kFeatureFSR); fsrEndEvaluation records ffxDispatch(upscale)
-* onto the SL-provided command buffer. FSR3 FRAME GENERATION lives in a SEPARATE, independently-loadable
+* onto the SL-provided command buffer. FSR FRAME GENERATION lives in a SEPARATE, independently-loadable
 * plugin (kFeatureFSR_G / sl.fsr_g), a structural twin of sl.dlss_g — see source/plugins/sl.fsr_g.
 */
 
@@ -33,12 +33,10 @@
 
 #include "include/sl_fsr.h"
 
-// FFX-API (descriptor structs for the prebuilt amd_fidelityfx_vk.dll, resolved at runtime). FFX now
-// lives inside the fork under external/fidelityfx-sdk.
-#include "ffx_api/ffx_api.h"
-#include "ffx_api/ffx_api_loader.h"
-#include "ffx_api/ffx_upscale.h"
-#include "ffx_api/vk/ffx_api_vk.h"
+// FFX-API, under external/fidelityfx-sdk.
+#include "upscalers/include/ffx_upscale.h"
+#include "api/include/vk/ffx_api_vk.h"
+#include "source/plugins/sl.fsr/ffxRuntime.h"
 #include "source/plugins/sl.fsr/fsrDX12.h"
 #include "source/plugins/sl.fsr/ffxVulkan.h"
 
@@ -59,11 +57,11 @@ struct FSRContext
     chi::ICompute* compute{};
 
     // FFX-API runtime.
-    HMODULE ffxModule = nullptr;
-    ffxFunctions ffxApi{};
+    ffxrt::Runtime ffx{};
     ffxContext upscaleContext = nullptr;
     uint32_t ctxRenderW = 0, ctxRenderH = 0, ctxDisplayW = 0, ctxDisplayH = 0;
     bool ctxColorHDR = false;
+    bool versionsLogged = false;
     bool dispatchFaulted = false;
     // Replaced contexts and the frame they were replaced on. Frames still in flight may run them.
     std::vector<std::pair<ffxContext, uint32_t>> retiredContexts;
@@ -94,11 +92,11 @@ constexpr float kSkyrimViewSpaceToMeters = 0.01428222656f;
 ffxReturnCode_t destroyContext(fsr::FSRContext& ctx, ffxContext* context)
 {
     const ffxvk::DestroyViewsNow now;
-    return ctx.ffxApi.DestroyContext(context, nullptr);
+    return ctx.ffx.api.DestroyContext(context, nullptr);
 }
 
 // SEH-guarded FFX calls — kept in their OWN functions so __try has no C++ objects requiring unwinding
-// (C2712). The stock FFX DLL can access-violate on DXVK; latch the feature off instead of crashing.
+// (C2712). FFX can access-violate on a device it does not expect; latch the feature off instead of crashing.
 ffxReturnCode_t ffxCreateContextSEH(ffxFunctions& api, ffxContext* context, ffxCreateContextDescHeader* desc)
 {
     __try { return api.CreateContext(context, desc, nullptr); }
@@ -123,18 +121,6 @@ VkImageLayout ffxStateToLayout(uint32_t state)
         default:
             return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
-}
-
-std::wstring getPluginDir()
-{
-    HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(&getPluginDir), &self);
-    wchar_t path[MAX_PATH]{};
-    GetModuleFileNameW(self, path, MAX_PATH);
-    std::wstring p = path;
-    auto slash = p.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? L"." : p.substr(0, slash);
 }
 
 // Record a layout transition for one image on the SL command buffer; returns the old layout to restore.
@@ -176,24 +162,11 @@ VkImageCreateInfo imageInfoFromDesc(const chi::ResourceDescription& desc)
 
 bool loadFFX(fsr::FSRContext& ctx)
 {
-    if (ctx.ffxModule)
+    if (ctx.ffx.loader)
         return true;
-    const wchar_t* name = ctx.platform == RenderAPI::eD3D12 ? L"amd_fidelityfx_dx12.dll" : L"amd_fidelityfx_vk.dll";
-    std::wstring dll = getPluginDir() + L"\\" + name;
-    ctx.ffxModule = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!ctx.ffxModule) {
-        SL_LOG_WARN("sl.fsr: %S not found next to the plugin — FSR disabled", name);
-        return false;
-    }
-    ffxLoadFunctions(&ctx.ffxApi, ctx.ffxModule);
-    if (!ctx.ffxApi.CreateContext || !ctx.ffxApi.DestroyContext || !ctx.ffxApi.Configure || !ctx.ffxApi.Dispatch) {
-        SL_LOG_ERROR("sl.fsr: %S missing FFX-API entry points", name);
-        FreeLibrary(ctx.ffxModule);
-        ctx.ffxModule = nullptr;
-        return false;
-    }
-    SL_LOG_INFO("sl.fsr: loaded %S", name);
-    return true;
+    return ctx.platform == RenderAPI::eD3D12 ?
+        ffxrt::load(ctx.ffx, L"amd_fidelityfx_upscaler_dx12.dll", L"amd_fidelityfx_loader_dx12.dll", "sl.fsr") :
+        ffxrt::load(ctx.ffx, L"amd_fidelityfx_upscaler_vk.dll", L"amd_fidelityfx_loader_vk.dll", "sl.fsr");
 }
 
 // Destroys the retired contexts no frame in flight can still run. All of them when all is set (shutdown).
@@ -244,16 +217,27 @@ bool ensureUpscaleContext(fsr::FSRContext& ctx, uint32_t renderW, uint32_t rende
         ctx.compute->getPhysicalDevice(physical);
         backendDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
         backendDesc.header.pNext = nullptr;
-        backendDesc.vkDevice = (VkDevice)device;
-        backendDesc.vkPhysicalDevice = (VkPhysicalDevice)physical;
+        backendDesc.deviceContext.vkDevice = (VkDevice)device;
+        backendDesc.deviceContext.vkPhysicalDevice = (VkPhysicalDevice)physical;
         ffxvk::g_realDeviceProcAddr = ctx.realDeviceProcAddr;
-        backendDesc.vkDeviceProcAddr = &ffxvk::getDeviceProcAddr;
+        backendDesc.deviceContext.vkDeviceProcAddr = &ffxvk::getDeviceProcAddr;
         backend = &backendDesc.header;
     }
 
+    if (!ctx.versionsLogged) {
+        ctx.versionsLogged = true;
+        ffxrt::logVersions(ctx.ffx.api, FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE,
+            ctx.platform == RenderAPI::eD3D12 ? static_cast<void*>(device) : &backendDesc.deviceContext, "sl.fsr", "upscaler");
+    }
+
+    ffxCreateContextDescUpscaleVersion versionDesc{};
+    versionDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
+    versionDesc.header.pNext = backend;
+    versionDesc.version = FFX_UPSCALER_VERSION;
+
     ffxCreateContextDescUpscale upscaleDesc{};
     upscaleDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-    upscaleDesc.header.pNext = backend;
+    upscaleDesc.header.pNext = &versionDesc.header;
     // Skyrim's depth is standard [0=near .. 1=far], not reversed-Z, so no FFX_UPSCALE_ENABLE_DEPTH_INVERTED.
     upscaleDesc.flags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE |
         (colorHDR ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE : 0);
@@ -261,7 +245,7 @@ bool ensureUpscaleContext(fsr::FSRContext& ctx, uint32_t renderW, uint32_t rende
     upscaleDesc.maxUpscaleSize = { displayW, displayH };
     upscaleDesc.fpMessage = nullptr;
 
-    ffxReturnCode_t rc = ffxCreateContextSEH(ctx.ffxApi, &ctx.upscaleContext, &upscaleDesc.header);
+    ffxReturnCode_t rc = ffxCreateContextSEH(ctx.ffx.api, &ctx.upscaleContext, &upscaleDesc.header);
     if (rc != FFX_API_RETURN_OK) {
         SL_LOG_ERROR("sl.fsr: ffxCreateContext(upscale) failed 0x%08X", (uint32_t)rc);
         ctx.upscaleContext = nullptr;
@@ -271,6 +255,7 @@ bool ensureUpscaleContext(fsr::FSRContext& ctx, uint32_t renderW, uint32_t rende
     ctx.ctxColorHDR = colorHDR;
     SL_LOG_INFO("sl.fsr: FFX upscale context created (render %ux%u display %ux%u HDR=%s)",
         renderW, renderH, displayW, displayH, colorHDR ? "true" : "false");
+    ffxrt::logContextVersion(ctx.ffx.api, &ctx.upscaleContext, "sl.fsr", "upscaler");
     return true;
 }
 
@@ -323,7 +308,7 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
     auto& ctx = (*fsr::getContext());
     if (ctx.dispatchFaulted || (ctx.platform != RenderAPI::eVulkan && ctx.platform != RenderAPI::eD3D12))
         return Result::eErrorNotInitialized;
-    if (!ctx.ffxModule && !loadFFX(ctx))  // lazy load (never in slOnPluginStartup — vkCreateDevice re-entrancy)
+    if (!loadFFX(ctx))  // lazy load (never in slOnPluginStartup — vkCreateDevice re-entrancy)
         return Result::eErrorNotInitialized;
 
     sl::Constants* consts{};
@@ -443,7 +428,7 @@ sl::Result fsrEndEvaluation(chi::CommandList cmdList, const common::EventData& e
         dp.reset = (consts->reset == Boolean::eTrue);
         dp.preExposure = preExposure;
         dp.flags = 0;
-        rc = ffxDispatchSEH(ctx.ffxApi, &ctx.upscaleContext, &dp.header);
+        rc = ffxDispatchSEH(ctx.ffx.api, &ctx.upscaleContext, &dp.header);
 
         static ffxReturnCode_t s_logged = ~0u;
         if (rc != s_logged) {
@@ -522,7 +507,7 @@ bool slOnPluginStartup(const char* jsonConfig, void* device)
     config.at("appId").get_to(appId);
     config.at("deviceType").get_to(deviceType);
     ctx.platform = (RenderAPI)deviceType;
-    // Vulkan and D3D12 (FidelityFX's DX12 backend, amd_fidelityfx_dx12.dll). Anything else turns the plugin off by name, so the host
+    // Vulkan and D3D12 (FidelityFX's DX12 backend). Anything else turns the plugin off by name, so the host
     // sees the feature as unavailable instead of evaluations that fail one by one.
     if (ctx.platform != RenderAPI::eVulkan && ctx.platform != RenderAPI::eD3D12)
     {
@@ -572,7 +557,7 @@ void slOnPluginShutdown()
 {
     auto& ctx = (*fsr::getContext());
     // Streamline's shutdown contract: the host has finished all GPU work, so every context can go now.
-    if (ctx.ffxApi.DestroyContext) {
+    if (ctx.ffx.api.DestroyContext) {
         destroyRetired(ctx, 0, true);
         if (ctx.upscaleContext)
             destroyContext(ctx, &ctx.upscaleContext);
@@ -580,9 +565,7 @@ void slOnPluginShutdown()
     ffxvk::destroyRetiredViews();
     ctx.retiredContexts.clear();
     ctx.upscaleContext = nullptr;
-    if (ctx.ffxModule)
-        FreeLibrary(ctx.ffxModule);
-    ctx.ffxModule = nullptr;
+    ffxrt::unload(ctx.ffx);
     ctx.registerEvaluateCallbacks(kFeatureFSR, nullptr, nullptr);
     plugin::onShutdown(api::getContext());
 }

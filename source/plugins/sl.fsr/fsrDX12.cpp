@@ -1,13 +1,13 @@
 /*
-* Community Shaders sl.fsr plugin: FidelityFX's DX12 backend pieces. ffx_api_dx12.h cannot be included beside ffx_api_vk.h (both
-* declare the frame-generation swap chain keys), so the D3D12 descriptions are made here and fsrEntry.cpp names them through
+* Community Shaders sl.fsr plugin: FidelityFX's DX12 backend pieces. Each API's file includes only its own FidelityFX
+* header, so the D3D12 descriptions are made here and fsrEntry.cpp names them through
 * fsrDX12.h.
 */
 
 #include <d3d12.h>
 
-#include "ffx_api/ffx_api.h"
-#include "ffx_api/dx12/ffx_api_dx12.h"
+#include "api/include/ffx_api.h"
+#include "api/include/dx12/ffx_api_dx12.h"
 
 #include "source/plugins/sl.fsr/fsrDX12.h"
 

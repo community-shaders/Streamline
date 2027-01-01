@@ -1,9 +1,9 @@
 /*
 * Community Shaders sl.fsr plugin — public host API (UPSCALE ONLY).
 *
-* AMD FidelityFX FSR3 upscaling under kFeatureFSR, driven through the same Streamline interposer as
+* AMD FidelityFX FSR upscaling under kFeatureFSR, driven through the same Streamline interposer as
 * DLSS. The host tags inputs (slSetTagForFrame) + sets common constants (slSetConstants) and calls
-* slEvaluateFeature(kFeatureFSR, ...) exactly like the DLSS path. FSR3 FRAME GENERATION lives in a
+* slEvaluateFeature(kFeatureFSR, ...) exactly like the DLSS path. FSR FRAME GENERATION lives in a
 * SEPARATE, independently-loadable feature/plugin (kFeatureFSR_G / sl.fsr_g, see sl_fsr_g.h) so it is
 * interchangeable with DLSS-G behind identical hooking — only one FG feature loads at a time.
 *

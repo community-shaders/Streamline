@@ -249,10 +249,10 @@ constexpr Feature kFeatureNvPerf = 1002;
 
 constexpr Feature kFeatureDirectSR = 1003;
 
-//! AMD FidelityFX Super Resolution (FSR3) upscaling — Community Shaders sl.fsr plugin
+//! AMD FidelityFX Super Resolution (FSR) upscaling — Community Shaders sl.fsr plugin
 constexpr Feature kFeatureFSR = 1004;
 
-//! AMD FidelityFX FSR3 Frame Generation — Community Shaders sl.fsr_g plugin (mirrors kFeatureDLSS_G).
+//! AMD FidelityFX FSR Frame Generation — Community Shaders sl.fsr_g plugin (mirrors kFeatureDLSS_G).
 //! Split out of kFeatureFSR so frame generation is an independently loadable feature (only one FG
 //! feature — kFeatureFSR_G or kFeatureDLSS_G — is loaded at a time), exposing identical hooking.
 constexpr Feature kFeatureFSR_G = 1005;
